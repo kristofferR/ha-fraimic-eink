@@ -24,7 +24,7 @@ from .api import (
     firmware_supports_api_image,
 )
 from .cloud import cloud_timestamp
-from .const import DOMAIN
+from .const import DEFAULT_TIMEOUT, DOMAIN
 from .info_page import parse_info_page
 
 _LOGGER = logging.getLogger(__name__)
@@ -437,25 +437,38 @@ class FraimicDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         lock = getattr(runtime, "upload_lock", None)
         return lock is not None and lock.locked()
 
-    async def _async_probe(self) -> None:
+    async def async_confirm_awake(self, *, timeout: float = DEFAULT_TIMEOUT) -> bool:
+        """Ask the frame whether it is awake, and poll it when it answers.
+
+        For evidence that is not the frame's own word, such as a network
+        tracker. Returns False when it stays silent, and then changes nothing:
+        no online flag, no listeners, no failure count.
+        """
         if self.frame_busy:
-            return
+            return True  # whoever holds the frame is already talking to it
         if self.client.wrong_device is not None:
-            # Only the identity poll can tell whether the right frame is back.
+            # Only the identity poll can tell whether the right frame is back,
+            # and a failed one restarts the search for it.
             await self.async_request_refresh()
-            return
+            return True
         try:
-            await self.client.get_battery()
+            await self.client.get_battery(timeout=timeout)
         except FraimicError:
-            self.async_set_frame_online(False)
-            cloud_data = await self._async_cloud_snapshot()
-            if cloud_data is not None:
-                self.async_set_updated_data(cloud_data)
-                await self._async_save_cache()
+            return False
+        # Listeners first hear of the wake from the poll, with fresh data:
+        # told earlier, one could take the upload lock and the poll would be
+        # skipped as busy.
+        await self.async_refresh()
+        return True
+
+    async def _async_probe(self) -> None:
+        if await self.async_confirm_awake():
             return
-        # The frame answered: confirmed contact even if the full poll fails.
-        self.async_set_frame_online(True)
-        await self.async_request_refresh()
+        self.async_set_frame_online(False)
+        cloud_data = await self._async_cloud_snapshot()
+        if cloud_data is not None:
+            self.async_set_updated_data(cloud_data)
+            await self._async_save_cache()
 
     async def _async_update_data(self) -> dict[str, Any]:
         self._last_probe_attempt = time.time()

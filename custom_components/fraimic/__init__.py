@@ -65,6 +65,7 @@ from .scheduled_events import DATA_SCHEDULED_EVENTS, ScheduledEventManager
 from .scheduler import FraimicScheduler
 from .send_queue import FraimicSendQueue
 from .temporary_overlays import TemporaryOverlays
+from .wake_trackers import WakeTrackers
 from .services import async_setup_services
 
 _LOGGER = logging.getLogger(__name__)
@@ -221,6 +222,15 @@ async def async_setup_entry(hass: HomeAssistant, entry: FraimicConfigEntry) -> b
     temporary_overlays.start()
     entry.async_on_unload(scheduler.async_stop)
     cloud = entry.runtime_data.cloud
+    if entry.runtime_data.backend is None and (
+        cloud is None or entry.options.get(CONF_DELIVERY_MODE) == DELIVERY_HYBRID
+    ):
+        # Frames fed over the LAN. Cloud and backend frames wake for their own
+        # service, and a LAN request would only keep them up longer. Started
+        # last, so a frame that answers finds every listener in place.
+        trackers = WakeTrackers(hass, entry)
+        trackers.start()
+        entry.async_on_unload(trackers.stop)
     if (
         cloud is not None
         and entry.options.get(CONF_DELIVERY_MODE) == DELIVERY_CLOUD
