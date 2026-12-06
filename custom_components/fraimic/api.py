@@ -244,6 +244,11 @@ class FraimicClient:
         async with resp:
             try:
                 data = await resp.json(content_type=None)
+            except asyncio.TimeoutError as err:
+                # Headers arrived, then the body stalled past the timeout.
+                raise FraimicTimeoutError(
+                    f"Reply from Fraimic at {self._host} timed out"
+                ) from err
             except (aiohttp.ClientError, ValueError):
                 data = None
             if resp.status >= 400:
