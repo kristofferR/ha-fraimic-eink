@@ -258,9 +258,9 @@ class FraimicClient:
                 raise FraimicError(f"{method} {path} returned a non-JSON body")
             return data
 
-    async def get_info(self) -> dict[str, Any]:
+    async def get_info(self, *, timeout: float = DEFAULT_TIMEOUT) -> dict[str, Any]:
         """Return the full device snapshot from ``GET /api/info``."""
-        return await self._json("GET", "/api/info")
+        return await self._json("GET", "/api/info", timeout=timeout)
 
     async def get_info_page(self) -> str:
         """Return the raw ``GET /info`` HTML admin page.
