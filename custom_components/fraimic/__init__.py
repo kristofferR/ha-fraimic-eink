@@ -228,7 +228,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: FraimicConfigEntry) -> b
         # Frames fed over the LAN. Cloud and backend frames wake for their own
         # service, and a LAN request would only keep them up longer. Started
         # last, so a frame that answers finds every listener in place.
-        trackers = WakeTrackers(hass, entry)
+        trackers = WakeTrackers(hass, entry, wakes)
         trackers.start()
         entry.async_on_unload(trackers.stop)
     if (

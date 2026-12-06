@@ -446,14 +446,17 @@ class FraimicDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         """
         if self.frame_busy:
             return True  # whoever holds the frame is already talking to it
-        if self.client.wrong_device is not None:
-            # Only the identity poll can tell whether the right frame is back,
-            # and a failed one restarts the search for it.
-            await self.async_request_refresh()
-            return True
+        wrong_device = self.client.wrong_device is not None
         try:
-            await self.client.get_battery(timeout=timeout)
+            if wrong_device:
+                # The client refuses everything but the identity request.
+                await self.client.get_info(timeout=timeout)
+            else:
+                await self.client.get_battery(timeout=timeout)
         except FraimicError:
+            if wrong_device:
+                # Another frame holds this address, so ours is elsewhere.
+                self._async_maybe_rediscover(force=True)
             return False
         # Listeners first hear of the wake from the poll, with fresh data:
         # told earlier, one could take the upload lock and the poll would be

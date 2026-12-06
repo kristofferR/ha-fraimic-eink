@@ -35,6 +35,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     from .coordinator import FraimicConfigEntry
+    from .native_wakes import NativeWakes
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -55,9 +56,14 @@ def _is_tracker(data: EventStateChangedData) -> bool:
 class WakeTrackers:
     """Checks one frame when a tracker that matches it comes home."""
 
-    def __init__(self, hass: HomeAssistant, entry: FraimicConfigEntry) -> None:
+    def __init__(
+        self, hass: HomeAssistant, entry: FraimicConfigEntry, wakes: NativeWakes
+    ) -> None:
         self._hass = hass
         self._entry = entry
+        # Not ``runtime.wakes``: that is unset while a frame that left local
+        # delivery still has its old schedule caught once, to clear it.
+        self._wakes = wakes
         self._unsub_states: Callable[[], None] | None = None
         self._unsub_later: Callable[[], None] | None = None
         self._checking = False
@@ -126,6 +132,10 @@ class WakeTrackers:
     def _start_check(self, _now: Any = None) -> None:
         self._unsub_later = None
         if self._checking:
+            # A check that outlasted the interval; this hint follows it.
+            self._unsub_later = async_call_later(
+                self._hass, CHECK_EVERY, self._start_check
+            )
             return
         self._checking = True
         self._last_check = time.monotonic()
@@ -137,19 +147,18 @@ class WakeTrackers:
 
     def _hands_off(self) -> bool:
         """The frame must not be contacted, or its wake is being handled."""
-        runtime = self._entry.runtime_data
-        window = runtime.awake_window
-        wakes = runtime.wakes
-        return (window is not None and window.resting) or (
-            wakes is not None and wakes.catching
-        )
+        window = self._entry.runtime_data.awake_window
+        return (window is not None and window.resting) or self._wakes.catching
 
     async def _async_check(self) -> None:
-        coordinator = self._entry.runtime_data.coordinator
+        runtime = self._entry.runtime_data
+        coordinator = runtime.coordinator
         try:
             for attempt in range(CHECK_TRIES):
                 if attempt:
                     await asyncio.sleep(CHECK_EVERY)
+                async with runtime.upload_lock:
+                    pass  # the frame serves one request at a time
                 if self._hands_off() or await coordinator.async_confirm_awake(
                     timeout=CHECK_TIMEOUT
                 ):

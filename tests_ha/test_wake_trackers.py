@@ -28,6 +28,7 @@ from custom_components.fraimic.const import (
     DOMAIN,
     POWER_MODE_MINIMUM,
 )
+from custom_components.fraimic.coordinator import FraimicDataUpdateCoordinator
 from custom_components.fraimic.local_backend import (
     CONF_BACKEND_TOKEN,
     CONF_BACKEND_URL,
@@ -175,6 +176,69 @@ async def test_flapping_tracker_is_checked_once_per_interval(
     await _until(hass, lambda: frame_client["get_battery"].await_count == 2 * tries)
     await _settle(hass)
     assert frame_client["get_battery"].await_count == 2 * tries
+
+
+async def test_wrong_frame_at_the_host_is_asked_for_its_identity(
+    hass: HomeAssistant, entry: MockConfigEntry, frame_client: dict[str, AsyncMock]
+) -> None:
+    """The client refuses /api/battery there; a silent host still counts nothing."""
+    coordinator = entry.runtime_data.coordinator
+    entry.runtime_data.client.wrong_device = "fk_other"
+    frame_client["get_info"].side_effect = ASLEEP
+    tries = wake_trackers.CHECK_TRIES
+
+    with patch.object(
+        FraimicDataUpdateCoordinator, "_async_rediscover", AsyncMock()
+    ) as rediscover:
+        _come_home(hass)
+        await _until(hass, lambda: frame_client["get_info"].await_count == tries)
+        await _settle(hass)
+
+        assert coordinator.consecutive_failures == 0
+        # The tracker saw ours somewhere, and it is not at this address.
+        rediscover.assert_awaited_once()
+
+        frame_client["get_info"].side_effect = None
+        with patch.object(wake_trackers, "MIN_INTERVAL", 0):
+            _come_home(hass)
+            await _until(hass, lambda: entry.runtime_data.client.wrong_device is None)
+
+    frame_client["get_battery"].assert_not_awaited()
+    assert coordinator.frame_online
+
+
+async def test_busy_frame_is_asked_once_it_is_free(
+    hass: HomeAssistant, entry: MockConfigEntry, frame_client: dict[str, AsyncMock]
+) -> None:
+    lock = entry.runtime_data.upload_lock
+    await lock.acquire()  # an upload has the frame's one HTTP task
+
+    _come_home(hass)
+    await _settle(hass)
+    frame_client["get_battery"].assert_not_awaited()
+
+    lock.release()
+    await _until(hass, lambda: frame_client["get_info"].await_count == 1)
+
+
+async def test_hint_at_the_end_of_the_interval_follows_a_running_check(
+    hass: HomeAssistant, entry: MockConfigEntry, frame_client: dict[str, AsyncMock]
+) -> None:
+    lock = entry.runtime_data.upload_lock
+    await lock.acquire()  # keeps the first check waiting past the interval
+    later = dt_util.utcnow() + timedelta(seconds=wake_trackers.MIN_INTERVAL + 1)
+
+    with patch.object(wake_trackers, "CHECK_EVERY", 1):
+        _come_home(hass)
+        _come_home(hass)
+        await _settle(hass)
+        async_fire_time_changed(hass, later)
+        await _settle(hass)
+
+        lock.release()
+        await _until(hass, lambda: frame_client["get_info"].await_count == 1)
+        async_fire_time_changed(hass, later + timedelta(seconds=2))
+        await _until(hass, lambda: frame_client["get_battery"].await_count == 2)
 
 
 @pytest.mark.parametrize("owner", ["awake_window", "native_wake"])
