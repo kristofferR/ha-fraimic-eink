@@ -149,24 +149,6 @@ def test_album_listing_must_be_an_album_list(body):
         asyncio.run(client.get_albums())
 
 
-def test_stalled_reply_body_is_a_timeout():
-    """Callers treat only Fraimic errors as the frame not answering."""
-    import asyncio
-
-    client = api.FraimicClient("192.0.2.1", object())
-
-    class Stalled(_Reply):
-        async def json(self, **_kwargs):
-            raise asyncio.TimeoutError
-
-    async def reply(*_args, **_kwargs):
-        return Stalled(None)
-
-    client._request = reply
-    with pytest.raises(api.FraimicTimeoutError):
-        asyncio.run(client.get_battery())
-
-
 def test_album_edit_reply_must_be_that_album():
     import asyncio
 

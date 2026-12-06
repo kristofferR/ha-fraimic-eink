@@ -113,13 +113,17 @@ async def test_matching_tracker_coming_home_polls_the_frame(
     assert coordinator.data["battery"]["percent"] == 81
 
 
+@pytest.mark.parametrize("silence", [ASLEEP, TimeoutError()], ids=["asleep", "stalled"])
 async def test_silent_frame_changes_nothing(
-    hass: HomeAssistant, entry: MockConfigEntry, frame_client: dict[str, AsyncMock]
+    hass: HomeAssistant,
+    entry: MockConfigEntry,
+    frame_client: dict[str, AsyncMock],
+    silence: Exception,
 ) -> None:
     """A tracker's word alone never reaches the send queue or scheduler."""
     coordinator = entry.runtime_data.coordinator
     coordinator.frame_online = True  # stale: nothing has polled it since
-    frame_client["get_battery"].side_effect = ASLEEP
+    frame_client["get_battery"].side_effect = silence
     listener = Mock()
     coordinator.async_add_listener(listener)
 

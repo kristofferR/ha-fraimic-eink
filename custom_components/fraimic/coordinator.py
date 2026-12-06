@@ -453,7 +453,9 @@ class FraimicDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 await self.client.get_info(timeout=timeout)
             else:
                 await self.client.get_battery(timeout=timeout)
-        except FraimicError:
+        except (FraimicError, TimeoutError):
+            # TimeoutError: headers, then a body that stalled; the client
+            # only wraps a timeout that comes before the headers.
             if wrong_device:
                 # Another frame holds this address, so ours is elsewhere.
                 self._async_maybe_rediscover(force=True)
