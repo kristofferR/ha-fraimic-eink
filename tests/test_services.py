@@ -1030,3 +1030,100 @@ def test_sends_behind_a_render_collapse_to_the_newest(monkeypatch, newer_manual)
         assert [c.args[0] for c in client.upload_image.await_args_list] == [
             b"first", b"camera",
         ]
+
+
+def _bin_hass(entry):
+    async def run_in_executor(func, *args):
+        return func(*args)
+
+    return SimpleNamespace(
+        config_entries=SimpleNamespace(
+            async_entries=lambda _domain: [entry],
+            async_get_entry=lambda _entry_id: entry,
+        ),
+        async_add_executor_job=run_in_executor,
+    )
+
+
+_LARGE_BIN_SIZE = 2_304_000
+
+
+@pytest.mark.parametrize(
+    ("payload", "match"),
+    [
+        (b"\x11" * (_LARGE_BIN_SIZE - 1), "2304000"),
+        # One pixel uses the panel's unused nibble 4.
+        (b"\x14" + b"\x11" * (_LARGE_BIN_SIZE - 1), "Spectra 6 inks"),
+    ],
+    ids=["wrong_size", "unused_nibble"],
+)
+def test_upload_bin_rejects_invalid_buffers_before_touching_the_frame(
+    monkeypatch: pytest.MonkeyPatch, payload: bytes, match: str
+) -> None:
+    services = _load_services(monkeypatch)
+    entry = _entry(services)
+    entry.data = {services.CONF_WIDTH: 1440, services.CONF_HEIGHT: 2560}
+    hass = _bin_hass(entry)
+
+    async def source_bytes(_hass, **_kwargs):
+        return payload
+
+    async def fail_upload(*_args, **_kwargs):
+        raise AssertionError("an invalid buffer must not upload")
+
+    monkeypatch.setattr(services, "async_get_source_bytes", source_bytes)
+    monkeypatch.setattr(services, "async_render_and_upload", fail_upload)
+
+    with pytest.raises(services.ServiceValidationError, match=match):
+        asyncio.run(
+            services._async_handle_upload_bin(
+                _call(hass, {services.ATTR_PATH: "/media/fraimic/a.bin"})
+            )
+        )
+
+    # The guard is taken first and always released, even on rejection.
+    assert entry.scheduler.events == [("begin", None), ("finish", False)]
+
+
+def test_upload_bin_sends_the_file_unchanged_and_releases_the_hold(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    services = _load_services(monkeypatch)
+    entry = _entry(services)
+    entry.data = {services.CONF_WIDTH: 1440, services.CONF_HEIGHT: 2560}
+    entry.runtime_data.coordinator = SimpleNamespace(async_update_listeners=lambda: None)
+    hass = _bin_hass(entry)
+    payload = b"\x12\x35\x60" * (_LARGE_BIN_SIZE // 3)
+    assert len(payload) == services.frame_bin_size(1440, 2560)
+    captured: dict = {}
+
+    async def source_bytes(_hass, **kwargs):
+        captured["path"] = kwargs["path"]
+        return payload
+
+    def fake_bin_to_png(data, width, height, preview_rotate=0):
+        captured["preview_args"] = (data, width, height, preview_rotate)
+        return b"png"
+
+    async def upload(_hass, _entry, raw, overrides, **kwargs):
+        captured["raw"] = raw
+        captured["overrides"] = overrides
+        captured["kwargs"] = kwargs
+        return {"uploaded": True}
+
+    monkeypatch.setattr(services, "async_get_source_bytes", source_bytes)
+    monkeypatch.setattr(services, "bin_to_png", fake_bin_to_png)
+    monkeypatch.setattr(services, "async_render_and_upload", upload)
+
+    asyncio.run(
+        services._async_handle_upload_bin(
+            _call(hass, {services.ATTR_PATH: "/media/fraimic/art.bin"})
+        )
+    )
+
+    assert captured["path"] == "/media/fraimic/art.bin"
+    assert captured["preview_args"] == (payload, 1440, 2560, 0)
+    assert captured["overrides"] == {}
+    assert captured["kwargs"]["rendered"] == (payload, b"png", "bin")
+    assert captured["kwargs"]["title"] == "art.bin"
+    assert entry.scheduler.events == [("begin", None), ("finish", True)]
