@@ -88,6 +88,11 @@ class NativeWakes:
         return self.supported is True and self.schedule is not None
 
     @property
+    def catching(self) -> bool:
+        """Whether a scheduled wake is being probed, served or put to sleep."""
+        return self._catching
+
+    @property
     def _issue_id(self) -> str:
         return f"wake_missed_{self.entry.entry_id}"
 

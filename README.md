@@ -401,6 +401,28 @@ the frame. Opening the dashboard also probes at most every five minutes. Local
 queued sends are latest-wins: a newer pending image replaces the previous one.
 Identical rendered content is skipped to avoid unnecessary redraws.
 
+#### Noticing a wake sooner
+
+Between polls, Home Assistant cannot tell that a sleeping frame has woken:
+Minimum never polls and Balanced polls hourly. A `device_tracker` entity for
+the frame closes that gap, with nothing to set up in this integration:
+
+- A router integration that tracks network clients, such as UniFi, sends the
+  frame no extra traffic.
+- Home Assistant's [Ping](https://www.home-assistant.io/integrations/ping/)
+  integration, added for the frame's IP address. Enable its device tracker
+  entity, which is disabled by default. It pings every 30 seconds.
+
+The tracker is matched to the frame by IP or MAC address. When it changes to
+`home`, Home Assistant asks the frame itself, at most once every 30 seconds.
+Only the frame's answer counts: its data is refreshed, a queued send is
+delivered and a due queue change goes out. A frame that does not answer stays
+as it was, and a tracker changing to `not_home` is ignored, because trackers
+report a sleeping frame minutes late.
+
+Trackers are not used with Cloud or Backend delivery, or while a Hybrid frame
+sleeps between awake windows.
+
 **Sleep after upload** is an experimental option. It waits for rendering to
 finish before sleeping an unplugged frame, provided no upload or queue work
 remains and firmware keep-awake is off.
