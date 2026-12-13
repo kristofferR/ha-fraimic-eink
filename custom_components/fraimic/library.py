@@ -10,11 +10,13 @@ Layout on disk:
     fraimic_library/
       manifest.json                     image metadata (albums, crops, ...)
       originals/{image_id}_{filename}   uploaded source, byte-exact
+    .cache/fraimic/library/
       thumbs/{image_id}.jpg             panel grid thumbnail (derived, on demand)
       renders/{image_id}/{WxH}_{hash}.bin/.png/.json   cached conversions
 
-Only originals + manifest are canonical; everything else is a derivative that
-can be regenerated (and is, by the background backfill worker).
+Only originals + manifest are canonical and backed up; everything under
+``.cache/`` is a derivative that can be regenerated (and is, by the background
+backfill worker), so Home Assistant leaves it out of backups.
 """
 
 from __future__ import annotations
@@ -36,6 +38,7 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 
 from .api import FraimicError, FraimicTimeoutError
+from .cache_dirs import move_legacy_dir
 from .const import (
     ATTR_FIT,
     ATTR_ROTATE,
@@ -43,6 +46,7 @@ from .const import (
     DELIVERY_HYBRID,
     DOMAIN,
     LIBRARY_ALBUM_DEFAULT,
+    LIBRARY_CACHE_DIR,
     LIBRARY_DIR,
     LIBRARY_THUMB_SIZE,
     MAX_SOURCE_BYTES,
@@ -149,8 +153,9 @@ class FraimicLibrary:
         self.hass = hass
         self.root = Path(hass.config.path(LIBRARY_DIR))
         self.originals_dir = self.root / "originals"
-        self.thumbs_dir = self.root / "thumbs"
-        self.renders_dir = self.root / "renders"
+        cache_root = Path(hass.config.path(LIBRARY_CACHE_DIR))
+        self.thumbs_dir = cache_root / "thumbs"
+        self.renders_dir = cache_root / "renders"
         self.manifest_path = self.root / "manifest.json"
         self.images: dict[str, LibraryImage] = {}
         self._manifest_lock = asyncio.Lock()
@@ -170,6 +175,8 @@ class FraimicLibrary:
         )
 
     def _setup_sync(self) -> dict[str, LibraryImage]:
+        move_legacy_dir(self.root / "thumbs", self.thumbs_dir)
+        move_legacy_dir(self.root / "renders", self.renders_dir)
         for path in (self.root, self.originals_dir, self.thumbs_dir, self.renders_dir):
             path.mkdir(parents=True, exist_ok=True)
         if not self.manifest_path.exists():

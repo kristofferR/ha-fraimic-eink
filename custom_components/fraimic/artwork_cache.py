@@ -37,7 +37,9 @@ from .const import (
     DEFAULT_ARTWORK_CACHE,
     DEFAULT_ARTWORK_CACHE_MAX_MB,
     DOMAIN,
+    LEGACY_ARTWORK_CACHE_DIR,
 )
+from .cache_dirs import move_legacy_dir
 from .helpers import loaded_fraimic_entries
 from .image_convert import is_valid_bin
 
@@ -82,6 +84,7 @@ class ArtworkCache:
         await self.hass.async_add_executor_job(self._setup_sync)
 
     def _setup_sync(self) -> None:
+        move_legacy_dir(Path(self.hass.config.path(LEGACY_ARTWORK_CACHE_DIR)), self.root)
         self.items_dir.mkdir(parents=True, exist_ok=True)
         self.metadata_dir.mkdir(parents=True, exist_ok=True)
 

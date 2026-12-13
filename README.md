@@ -420,7 +420,8 @@ The frame has six ink colours, so a monitor preview cannot reproduce its physica
 appearance exactly. See [image conversion](docs/image-conversion.md) for the
 palette, processing pipeline, and native buffer formats.
 
-Downloaded artwork and conversions are cached under `<config>/fraimic_cache/`.
+Downloaded artwork and conversions are cached under `<config>/.cache/fraimic/`,
+which Home Assistant leaves out of backups.
 The default is 30 days with a 2 GB limit. **Forever** disables expiry and size
 eviction; **off** disables the persistent cache. The integration prepares the
 next three fixed playlist pictures by default (configurable from 0 to 12).

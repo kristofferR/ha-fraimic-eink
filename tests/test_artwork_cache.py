@@ -138,6 +138,35 @@ def test_source_and_render_survive_manager_restart(tmp_path, monkeypatch) -> Non
     asyncio.run(run())
 
 
+
+def test_setup_moves_the_cache_out_of_backed_up_config(tmp_path, monkeypatch) -> None:
+    cache_mod = _load_cache(monkeypatch)
+    entry = SimpleNamespace(
+        options={cache_mod.CONF_ARTWORK_CACHE: cache_mod.ARTWORK_CACHE_FOREVER}
+    )
+    hass = _Hass(tmp_path, [entry])
+
+    async def fetch() -> bytes:
+        raise AssertionError("the moved cache should answer")
+
+    async def run() -> None:
+        old = cache_mod.ArtworkCache(hass)
+        await old.async_setup()
+        old._last_cleanup = time.monotonic()
+        await old.async_store_source("provider:x:1", entry, b"kept")
+        # Lay the files out the way 3.3 did.
+        old.root.rename(tmp_path / "fraimic_cache")
+        old.root.parent.rmdir()
+
+        moved = cache_mod.ArtworkCache(hass)
+        await moved.async_setup()
+        moved._last_cleanup = time.monotonic()
+        assert moved.root == tmp_path / ".cache" / "fraimic" / "artwork"
+        assert not (tmp_path / "fraimic_cache").exists()
+        assert await moved.async_get_or_fetch_source("provider:x:1", entry, fetch) == b"kept"
+
+    asyncio.run(run())
+
 def test_forever_policy_wins_for_shared_cache(tmp_path, monkeypatch) -> None:
     cache_mod = _load_cache(monkeypatch)
     bounded = SimpleNamespace(

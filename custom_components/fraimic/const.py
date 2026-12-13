@@ -304,7 +304,14 @@ AUTO_DOMINANCE_THRESHOLD: Final = 0.7
 # rendered .bin/.png pairs are cached per (resolution + conversion params) so a
 # playlist/scene can re-send an image without paying the dither cost again.
 LIBRARY_DIR: Final = "fraimic_library"
-ARTWORK_CACHE_DIR: Final = "fraimic_cache"
+# Everything that can be downloaded or rendered again lives under
+# <config>/.cache/, which Home Assistant leaves out of backups. The artwork
+# cache alone can grow past Home Assistant Cloud's 5 GB backup limit.
+CACHE_DIR: Final = ".cache/fraimic"
+ARTWORK_CACHE_DIR: Final = f"{CACHE_DIR}/artwork"
+LIBRARY_CACHE_DIR: Final = f"{CACHE_DIR}/library"
+# Where 3.3 and earlier kept the artwork cache; moved on setup.
+LEGACY_ARTWORK_CACHE_DIR: Final = "fraimic_cache"
 LIBRARY_ALBUM_DEFAULT: Final = "Images"
 # Longest edge of the JPEG thumbnails served to the panel grid.
 LIBRARY_THUMB_SIZE: Final = 480
