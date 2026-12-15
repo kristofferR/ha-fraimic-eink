@@ -255,6 +255,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: FraimicConfigEntry) -> b
 async def async_unload_entry(hass: HomeAssistant, entry: FraimicConfigEntry) -> bool:
     """Unload a config entry."""
     unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+    if unload_ok and (backend := entry.runtime_data.backend) is not None and backend.voice is not None:
+        # HA bounds the wait for on-unload callbacks. A slow journal write
+        # must finish before the replacement entry loads the same file.
+        await backend.voice.async_shutdown()
     if unload_ok and not loaded_fraimic_entries(hass):
         # Last frame gone: stop the library's background worker. The HTTP views
         # stay registered (aiohttp routes can't be removed) and answer 503.

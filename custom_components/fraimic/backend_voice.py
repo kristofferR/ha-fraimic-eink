@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import io
+import logging
 import time
 import wave
 from collections.abc import AsyncIterator
@@ -28,6 +29,11 @@ from .coordinator import FraimicConfigEntry
 from .library import get_library
 from .library_model import Creation
 from .render.card import result_card
+
+_LOGGER = logging.getLogger(__name__)
+MAX_VOICE_JOBS = 512
+TERMINAL_TRANSFERS = {"failed", "cancelled", "expired", "uncertain"}
+DATA_PENDING_TRANSFERS = "pending_voice_transfers"
 
 
 def pcm_from_wav(raw: bytes) -> bytes:
@@ -68,11 +74,16 @@ class ForwardToFraimic(Exception):
 class VoiceJobs:
     def __init__(self, hass: HomeAssistant, entry: FraimicConfigEntry) -> None:
         self.hass, self.entry = hass, entry
-        self.store: Store[dict[str, Any]] = Store(hass, 1, f"{DOMAIN}.voice.{entry.entry_id}")
+        self.store: Store[dict[str, Any]] = Store(
+            hass, 1, f"{DOMAIN}.voice.{entry.entry_id}", private=True, atomic_writes=True
+        )
         self.directory = Path(hass.config.path(".storage", f"fraimic_voice_{entry.entry_id}"))
         self.jobs: dict[str, dict[str, Any]] = {}
+        self._dirty = False
+        self.closed = False
         self.tasks: dict[str, asyncio.Task[bytes]] = {}
         self.lock = asyncio.Lock()
+        self._write_lock = asyncio.Lock()
 
     async def async_setup(self) -> None:
         self.jobs = await self.store.async_load() or {}
@@ -80,6 +91,9 @@ class VoiceJobs:
         # Processing records stay uncertain. Only an already-saved library
         # creation/frozen result can complete them without invoking providers.
         await self._cleanup()
+        pending = self.hass.data[DOMAIN].get(DATA_PENDING_TRANSFERS, {}).pop(self.entry.entry_id, None)
+        if pending:
+            await self.async_remember_transfers(pending)
 
     def _manager(self) -> AiArtManager:
         manager = get_ai_manager(self.hass)
@@ -90,29 +104,85 @@ class VoiceJobs:
     def _voice(self) -> VoiceSettings:
         return self._manager().voice(self.entry.entry_id)
 
-    def shutdown(self) -> None:
-        for task in self.tasks.values():
-            task.cancel()
+    async def async_shutdown(self) -> None:
+        # Drain a poll's journal write before a replacement entry loads it.
+        self.closed = True
+        async with self.lock:
+            async with self._write_lock:
+                for task in self.tasks.values():
+                    task.cancel()
+            try:
+                await self._flush_changes()
+            except (HomeAssistantError, OSError):
+                # Raising here makes HA mark the entry permanently failed to
+                # unload. Pass only transfer facts to the next instance.
+                pending = self.hass.data[DOMAIN].setdefault(DATA_PENDING_TRANSFERS, {})
+                pending[self.entry.entry_id] = [
+                    {"job_id": ident, **job["transfer"]}
+                    for ident, job in self.jobs.items() if "transfer" in job
+                ]
+                _LOGGER.warning("Voice transfer history is only in memory until storage recovers")
 
     async def _save(self) -> None:
-        await self.store.async_save(self.jobs)
+        # Store logs write errors and returns normally. Verify each journal
+        # boundary before relying on it to suppress a repeated provider call.
+        async with self._write_lock:
+            snapshot = {ident: dict(job) for ident, job in self.jobs.items()}
+            await self.store.async_save(snapshot)
+            if await self.store.async_load() != snapshot:
+                raise HomeAssistantError("Could not persist the voice journal")
+
+    async def _flush_changes(self) -> None:
+        if self._dirty:
+            await self._save()
+            self._dirty = False
+
+    async def async_remember_transfers(self, reports: list[dict[str, Any]]) -> None:
+        """Keep the outcome with the voice request when it leaves the eight-job snapshot."""
+        async with self.lock:
+            if self.closed:
+                return  # The poll finished after unload.
+            for report in reports:
+                job = self.jobs.get(report.get("job_id", ""))
+                if not job or job["state"] not in {"ready", "forwarded"}:
+                    continue
+                served = report.get("served_at")
+                if served is None and report.get("state") not in TERMINAL_TRANSFERS:
+                    continue
+                previous = job.get("transfer", {})
+                if previous.get("served_at") is not None:
+                    continue
+                transfer = {"state": report.get("state"), "served_at": served}
+                if transfer != previous:
+                    job["transfer"] = transfer
+                    self._dirty = True
+            try:
+                await self._flush_changes()
+            except (HomeAssistantError, OSError):
+                _LOGGER.warning("Could not save voice transfer history, retrying on the next poll")
 
     async def _cleanup(self) -> None:
-        cutoff = time.time() - 86400
+        now = time.time()
         for ident, job in list(self.jobs.items()):
-            if job["created"] < cutoff and ident not in self.tasks:
+            if ident in self.tasks:
+                continue
+            if job["created"] < now - 86400 and job["state"] != "expired":
                 await self.hass.async_add_executor_job((self.directory / f"{ident}.bin").unlink, True)
                 # Keep a small replay tombstone longer than companion tickets.
                 self.jobs[ident] = {"created": job["created"], "state": "expired",
                                     "hash": job["hash"], "orientation": job["orientation"]}
-            if job["created"] < time.time() - 8 * 86400:
+                self._dirty = True
+            if job["created"] < now - 8 * 86400:
                 del self.jobs[ident]
-        await self._save()
+                self._dirty = True
+        await self._flush_changes()
 
     async def async_process(self, ident: str, audio: bytes, orientation: str) -> bytes:
         pcm = await self.hass.async_add_executor_job(pcm_from_wav, audio)
         digest = hashlib.sha256(audio).hexdigest()
         async with self.lock:
+            if self.closed:
+                raise HomeAssistantError("Voice processing stopped")
             await self._cleanup()
             job = self.jobs.get(ident)
             if job is not None and (job["hash"] != digest or job["orientation"] != orientation):
@@ -120,7 +190,7 @@ class VoiceJobs:
             if ident in self.tasks:
                 task = self.tasks[ident]
             else:
-                if self.tasks or len(self.jobs) >= 512:
+                if self.tasks or (job is None and len(self.jobs) >= MAX_VOICE_JOBS):
                     raise HomeAssistantError("Voice capacity reached")
                 if job is None:
                     job = {"created": time.time(), "state": "accepted", "hash": digest,

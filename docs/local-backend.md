@@ -18,10 +18,18 @@ empty database so synthetic polls cannot count as physical frame contact.
 The integration was also installed on HA 2026.10.2 from the tested autofix commit.
 All 120 payload hashes and HA's configuration check passed; after a Core restart,
 the entry loaded without Fraimic startup errors and the new voice endpoint
-rejected unauthenticated requests. The previous installation is retained for
-rollback. Backend mode has **not been activated**, and the frame still uses its
-existing vendor path. The older research experiments are useful protocol evidence,
-not acceptance tests for this implementation.
+rejected unauthenticated requests. The previous installation was retained for
+rollback.
+
+The [25 October hardware test](https://github.com/kristofferR/ha-fraimic-eink/issues/99)
+subsequently exercised this deployment on the Large. With vendor traffic blocked,
+one recording returned a fixed image. The owner separately confirmed the picture
+on the panel. Speech recognition and generation were disabled. The test ended
+with the original routing, Hybrid settings and playback restored.
+
+The Large also polled after a companion redeploy and during a WAN block with local
+time and probe routes. Cold boot, a fresh time sync, actual wake cycles and
+interrupted transfers on hardware still need verification.
 
 The first hardware target is the **Large, native 1440 × 2560**, already paired.
 Read-only HA inspection on **25 October 2026, 01:18 UTC** found:
@@ -41,11 +49,10 @@ Seven days of recorder history contain recharge jumps to 100%, unknown charging
 intervals and a long 95–100% plateau. They cannot establish comparable per-mode
 battery consumption. There is no measured battery improvement to report.
 
-A 72-hour observational baseline started on 25 October at 02:29 UTC, sampling
-read-only device and HA state every 15 minutes. Normal playback and morning
-automations continue. This is not yet a controlled comparison between modes;
-exclude charging periods and the 95–100% plateau, record mode changes and leave
-unreachable periods as missing observations.
+A 72-hour observational baseline started on 25 October at 02:29 UTC with
+15-minute samples and normal automations enabled. A controlled comparison
+requires separate runs. Exclude charging periods and the 95–100% plateau,
+record mode changes and leave unreachable periods as missing observations.
 
 **Vendor-free** means the frame's API, audio and panel traffic stays on the local
 backend. Public NTP and the stock TCP probe may remain reachable. **WAN-free** is
@@ -248,9 +255,23 @@ must preserve this directory.
   stock firmware presents as failure and leaves the previous picture in place.
 - Frozen voice assets expire after one hour without a download; scheduled art
   expires after seven days or its earlier composition deadline. Served assets
-  remain available for up to three minutes for bounded retries.
+  remain available for up to three minutes for bounded retries. If a later
+  retry breaks, the original transfer stays recorded as served, even across
+  restarts. Four interrupted attempts with no completed transfer mark the
+  job failed and release its panel bytes. Voice history saves observed
+  outcomes across reloads and after a request leaves the companion's
+  eight-job snapshot. A recording awaiting same-ID recovery shows Working.
+  A cached ticket past its deadline shows Unavailable even while offline.
+  If no outcome or current report is available, it shows Unknown.
 - HA frozen voice results retain for 24 hours, with replay tombstones for eight
-  days (maximum 512 records per frame). Cleanup runs on setup and new requests.
+  days (maximum 512 records per frame). A full history blocks new jobs but
+  still allows retrieval of an existing result. Cleanup runs on setup and
+  new requests. HA saves the private journal atomically and reads it back
+  to check the write. Failed cleanup or transfer-history changes remain
+  pending for the next poll or cleanup. Reload waits for pending writes.
+  If storage still fails during reload, HA passes unsaved transfer outcomes
+  to the new entry in memory. A full HA restart before storage recovers
+  can lose those unsaved observations.
   Library originals/provenance are permanent until deleted through normal library
   actions. Transcripts are private library metadata, never application log text.
 
@@ -273,9 +294,9 @@ asleep; it is reported unreachable only after it misses a published wake by
 The [saved-build TLS analysis](firmware/tls-durability.md) supersedes the older
 expiry assumptions in the epic: Large 0.2.29 and Standard 0.2.28 omit date checks,
 use the same embedded roots and supply no CRL. CA revocation predates the successful
-research device tests. Fresh-key replacement passes host verification; physical
-fresh-key rotation, future firmware/trust changes and unattended lifecycle behavior
-remain unverified. Never infer support for an unseen firmware image.
+research device tests. The Large accepted the replacement EC certificate and
+polled after each live EC → RSA → EC change. Standard hardware, future firmware
+and unattended rotation still require verification.
 
 The deployed listener accepted an original RSA leaf to fresh EC leaf reload
 without a process restart. Testing exposed a rollback issue in the initial
@@ -287,8 +308,7 @@ invalid key pairs, and established connections.
 
 The saved replacement research leaf lacks an Authority Key Identifier. It passes
 ordinary OpenSSL chain, hostname and date checks but fails Python's stricter
-RFC 5280 verification. This is a fixture limitation, not evidence that verification
-should be relaxed for the HA bridge. Physical frame acceptance is still pending.
+RFC 5280 verification. Keep verification enabled on the HA bridge.
 
 Provision certificates privately; this repository contains no chain-signing keys,
 device credentials or certificate-issuance automation. To replace the leaf, put
@@ -323,9 +343,10 @@ The concrete activation sequence for a separately approved live test is:
 Record timestamps, firmware/build, server state, frame log evidence and visual
 observations for each case. Do not check these off on the basis of fixture tests.
 
-- Vendor blocked: cold boot and normal poll; fixed-image voice round trip; backend
-  restart before/after WAV acceptance, during finalize and during transfer; HA
-  restart during a possibly billed call; interruption and ticket expiry.
+- With vendor traffic blocked, repeat the fixed-image check after a cold boot.
+  Check polling and restart the backend before and after WAV acceptance, during
+  finalize and during transfer. Test interruption, ticket expiry and HA restart
+  during a simulated billable call.
 - Rotate to a fresh-key leaf without changing the trusted chain. Test a deliberately
   rejected chain/hostname only in a bounded window with the working leaf ready.
   Reconcile the saved static expiry/revocation evidence with the exact live build.

@@ -14,6 +14,7 @@ import pytest
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.util import dt as dt_util
+from homeassistant.util.file import WriteError
 from PIL import Image
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
@@ -99,7 +100,10 @@ async def test_voice_creates_one_original_and_freezes_result_across_restart(
         restarted = VoiceJobs(hass, entry)
         await restarted.async_setup()
         overlays.base, overlays.dirty = old_base, True
-        assert await restarted.async_process(ident, audio, "portrait") == a
+        with patch("custom_components.fraimic.backend_voice.MAX_VOICE_JOBS", 1):
+            assert await restarted.async_process(ident, audio, "portrait") == a
+            with pytest.raises(HomeAssistantError, match="capacity"):
+                await restarted.async_process("f" * 32, audio, "portrait")
         assert overlays.base is None
         await overlays._async_tick()
         generate.assert_awaited_once()
@@ -304,6 +308,40 @@ async def test_voice_rejects_changed_content_and_invalid_wav(backend_entry: Any)
     assert len(pcm_from_wav(audio)) == 32000
 
 
+async def test_voice_cleanup_expires_results_once_and_retires_tombstones(
+    hass: HomeAssistant, backend_entry: Any,
+) -> None:
+    import time
+
+    entry, _ = backend_entry
+    jobs = entry.runtime_data.backend.voice
+    ident = "d" * 32
+    panel = jobs.directory / f"{ident}.bin"
+    await hass.async_add_executor_job(panel.write_bytes, b"result")
+    jobs.jobs[ident] = {
+        "state": "ready", "created": time.time() - 2 * 86400,
+        "hash": "digest", "orientation": "portrait", "transcript": "private",
+    }
+    await jobs._save()
+    with patch.object(jobs, "_save", wraps=jobs._save) as save:
+        with (
+            patch.object(jobs.store, "_async_write_data", side_effect=WriteError("disk full")),
+            pytest.raises(HomeAssistantError, match="voice journal"),
+        ):
+            await jobs._cleanup()
+        assert not await hass.async_add_executor_job(panel.exists)
+        assert jobs.jobs[ident]["state"] == "expired"
+        assert "transcript" not in jobs.jobs[ident]
+        await jobs._cleanup()  # Retry the failed journal write.
+        await jobs._cleanup()
+        assert save.await_count == 2
+        assert (await jobs.store.async_load())[ident]["state"] == "expired"
+        jobs.jobs[ident]["created"] -= 7 * 86400
+        await jobs._cleanup()
+        assert not jobs.jobs
+        assert save.await_count == 3
+
+
 async def test_failed_schedule_survives_restart_and_retries(hass: HomeAssistant, backend_entry: Any) -> None:
     import time
     entry, request = backend_entry
@@ -435,7 +473,7 @@ async def test_only_a_missed_wake_makes_a_sleeping_frame_unreachable(
 async def test_status_view_lists_voice_requests_without_tombstones(
     hass: HomeAssistant, backend_entry: Any, hass_client: Any,
 ) -> None:
-    entry, _ = backend_entry
+    entry, request = backend_entry
     jobs = entry.runtime_data.backend.voice
     with (
         patch.object(VoiceJobs, "_transcribe", new_callable=AsyncMock, return_value="A quiet forest"),
@@ -454,7 +492,30 @@ async def test_status_view_lists_voice_requests_without_tombstones(
     body = await reply.json()
     assert body["summary"] == "idle"
     assert [(r["id"], r["status"], r["mode"], r["transcript"], r["style"], r["cost"])
-            for r in body["requests"]] == [("c" * 32, "ready", "art", "A quiet forest", "Woodcut", 0.04)]
+            for r in body["requests"]] == [("c" * 32, "unknown", "art", "A quiet forest", "Woodcut", 0.04)]
+
+    backend = entry.runtime_data.backend
+    transfer = {"job_id": "c" * 32, "state": "ready", "served_at": None}
+    for state, expected in [("uploaded", "working"), ("processing", "working"),
+                            ("ready", "ready"), ("failed", "unavailable"), ("served", "served")]:
+        transfer["state"] = state
+        if state == "served":
+            transfer["served_at"] = jobs.jobs["c" * 32]["created"]
+        request.return_value = {"jobs": [dict(transfer)]}
+        await backend.async_status()
+        if state in {"failed", "served"}:
+            # The companion returns only its latest eight jobs.
+            request.return_value = {"jobs": [{"job_id": str(i)} for i in range(8)]}
+            await backend.async_status()
+        reply = await client.get(f"/api/fraimic/backend/status/{entry.entry_id}")
+        record = (await reply.json())["requests"][0]
+        assert record["status"] == expected
+        assert (record["served_at"] is not None) == (state == "served")
+        if state == "ready":
+            # With the companion offline the last successful snapshot can age out.
+            backend.status["jobs"][0]["expires_at"] = 1.0
+            reply = await client.get(f"/api/fraimic/backend/status/{entry.entry_id}")
+            assert (await reply.json())["requests"][0]["status"] == "unavailable"
 
     # History ages out even when no new request triggers voice-job cleanup.
     cutoff_time = jobs.jobs["c" * 32]["created"] + 86400
@@ -465,6 +526,32 @@ async def test_status_view_lists_voice_requests_without_tombstones(
         reply = await client.get(f"/api/fraimic/backend/status/{entry.entry_id}")
         assert (await reply.json())["requests"] == []
     assert jobs.jobs["c" * 32]["transcript"] == "A quiet forest"
+
+
+async def test_voice_outcome_survives_write_errors_during_reload(
+    hass: HomeAssistant, backend_entry: Any,
+) -> None:
+    entry, request = backend_entry
+    backend = entry.runtime_data.backend
+    ident, now = "e" * 32, dt_util.utcnow().timestamp()
+    backend.voice.jobs[ident] = {
+        "state": "ready", "created": now, "hash": "digest", "orientation": "portrait",
+    }
+    await backend.voice._save()
+    with (
+        patch.object(backend.voice.store, "_async_write_data", side_effect=WriteError("disk full")),
+        patch("custom_components.fraimic.async_register_panel"),
+        patch("custom_components.fraimic._async_warm_catalogs"),
+        patch("custom_components.fraimic.async_start_sweep", return_value=lambda: None),
+    ):
+        request.return_value = {"jobs": [{"job_id": ident, "state": "served", "served_at": now}]}
+        await backend.async_status()
+        request.return_value = {"jobs": []}
+        assert await hass.config_entries.async_reload(entry.entry_id)
+        await hass.async_block_till_done()
+    replacement = entry.runtime_data.backend
+    assert replacement.job_status(ident)["served_at"] == now
+    assert (await replacement.voice.store.async_load())[ident]["transfer"]["served_at"] == now
 
 
 @pytest.mark.parametrize("state,expected", [

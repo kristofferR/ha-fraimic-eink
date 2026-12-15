@@ -3773,11 +3773,13 @@ class FraimicPanel extends HTMLElement {
       ? `<section class="auto-section"><h3>${preview.status === "waiting" ? "Waiting on the frame" : "Last handoff"}</h3><div class="backend-pending">${preview.thumbnail_url ? `<img ${this._imageAttrs(preview.thumbnail_url, "")}>` : ""}<div class="row-copy"><b>${h(preview.title)}</b><div class="backend-steps">${preview.handed_off_at ? `<span class="done">Handed off ${h(clock(preview.handed_off_at))}</span>` : ""}<span>${h(this._previewMeta(preview))}</span></div></div></div></section>`
       : "";
     const modes = Object.fromEntries(VOICE_MODES);
-    const pills = { served: ["Served", "ok"], ready: ["Ready", "active"], working: ["Working", "active"], forwarded: ["Sent to Fraimic", "active"], failed: ["Failed", "error"], uncertain: ["Uncertain", "warn"] };
+    const pills = { served: ["Served", "ok"], ready: ["Ready", "active"], working: ["Working", "active"], forwarded: ["Sent to Fraimic", "active"], failed: ["Failed", "error"], uncertain: ["Uncertain", "warn"], unavailable: ["Unavailable", "warn"], unknown: ["Unknown", "warn"] };
     const requests = (status.requests || []).map((request) => {
       const [label, tone] = pills[request.status] || [request.status, ""];
       const meta = request.status === "uncertain" ? "May have finished. It will not run again by itself."
-        : request.status === "failed" ? "Nothing changed on the frame."
+        : request.status === "unknown" ? "No download status from the companion."
+        : request.status === "unavailable" ? "The download is no longer available."
+        : request.status === "failed" ? "The voice request failed."
         : [modes[request.mode], request.style, request.cost != null ? usd(request.cost) : ""].filter(Boolean).join(" · ");
       const what = request.transcript ? `“${request.transcript}”` : request.mode === "fixed" ? "Fixed picture" : request.mode === "fraimic" ? "Recording sent to Fraimic" : "No transcript";
       const inner = `<time>${h(clock(request.created))}</time><div class="row-copy"><b>${h(what)}</b><span>${h(meta)}</span></div><span class="status-pill ${tone}">${h(label)}</span>`;

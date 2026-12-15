@@ -152,7 +152,6 @@ class LocalBackend:
             self.preview = preview
         self.voice = VoiceJobs(self.hass, self.entry)
         await self.voice.async_setup()
-        self.entry.async_on_unload(self.voice.shutdown)
 
     async def request(self, method: str, path: str, *, data: bytes | None = None,
                       payload: dict[str, object] | None = None,
@@ -172,6 +171,10 @@ class LocalBackend:
                     deadline = int(time.time() + 60)
                 await self.async_schedule(deadline)
             self.status = await self.request("GET", "/bridge/state")
+            if self.voice is not None:
+                await self.voice.async_remember_transfers(self.status.get("jobs") or [])
+                if self.voice.closed:
+                    raise BackendUnavailable("Local backend unloaded during poll")
             self.online = True
         except BackendUnavailable:
             self.online = False
@@ -185,6 +188,8 @@ class LocalBackend:
 
     def _changed(self) -> None:
         """Entities and the panel read backend state directly; nudge them."""
+        if self.voice is not None and self.voice.closed:
+            return  # Late replies must not restart the old coordinator's timers.
         coordinator = getattr(self.entry.runtime_data, "coordinator", None)
         if coordinator is not None:
             coordinator.async_update_listeners()
@@ -202,9 +207,18 @@ class LocalBackend:
         return SUMMARY_STATES.get(str(latest.get("state")), "idle")
 
     def job_status(self, ident: str | None) -> dict[str, Any] | None:
-        """The companion's latest report for one job, if still listed."""
-        return next((job for job in self.status.get("jobs") or []
-                     if ident is not None and job.get("job_id") == ident), None)
+        """Return an observed voice outcome or a currently listed job."""
+        if ident is not None and self.voice is not None:
+            outcome = self.voice.jobs.get(ident, {}).get("transfer")
+            if isinstance(outcome, dict):
+                return outcome
+        report = next((job for job in self.status.get("jobs") or []
+                       if ident is not None and job.get("job_id") == ident), None)
+        if report and report.get("state") in {"ready", "transferring"}:
+            expires = report.get("expires_at")
+            if isinstance(expires, (int, float)) and expires <= time.time() and report.get("served_at") is None:
+                return {**report, "state": "expired"}
+        return report
 
     def missed_wake(self, last_seen: float | None) -> int | None:
         """The earliest due wake the frame has not acknowledged."""
@@ -330,6 +344,7 @@ class BackendStatusView(HomeAssistantView):
 
     async def get(self, request: web.Request, entry_id: str) -> web.Response:
         from .ai_manager import get_ai_manager
+        from .backend_voice import TERMINAL_TRANSFERS
         from .http_helpers import require_loaded_entry
         from .library import get_library
 
@@ -368,10 +383,17 @@ class BackendStatusView(HomeAssistantView):
             elif companion.get("served_at") is not None:
                 status = "served"
             elif job["state"] == "ready":
-                status = "ready"
+                # HA may retain a frozen result after its download ticket dies.
+                state = companion.get("state")
+                if state in {"ready", "transferring"}:
+                    status = "ready"
+                elif state in {"uploading", "uploaded", "processing"}:
+                    status = "working"
+                else:
+                    status = "unavailable" if state in TERMINAL_TRANSFERS else "unknown"
             elif job["state"] == "forwarded":
                 # The companion's record says whether Fraimic's picture got through.
-                status = "uncertain" if companion.get("state") in ("failed", "uncertain", "expired") else "forwarded"
+                status = "uncertain" if job.get("transfer") else "forwarded"
             else:
                 status = "working"
             requests.append({

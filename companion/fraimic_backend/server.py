@@ -79,6 +79,17 @@ async def json_body(request: web.Request) -> dict[str, object]:
     return data
 
 
+async def _commit_transfer(update: Awaitable[None]) -> None:
+    """Finish journal transitions in order even if the HTTP client disconnects."""
+    task = asyncio.ensure_future(update)
+    try:
+        await asyncio.shield(task)
+    except asyncio.CancelledError:
+        # A running SQLite write cannot be cancelled. Don't let it race a retry.
+        await task
+        raise
+
+
 class Backend:
     def __init__(self, devices: list[Device], public_url: str, database: Path,
                  *, process_voice: VoiceProcessor | None = None,
@@ -116,9 +127,12 @@ class Backend:
                     # The HA journal decides whether a same-ID request can resume.
                     job.state = "uploaded"
                     await self._save(job)
-                elif job.state == "transferring":
-                    job.state = "ready"
-                    await self._save(job)
+                elif job.state in {"transferring", "ready"}:
+                    # Older journals can also contain an interrupted retry as ready.
+                    previous = job.state
+                    job.restore_transfer_state()
+                    if job.state != previous:
+                        await self._save(job)
             await self._expire()
 
     async def close(self) -> None:
@@ -438,9 +452,17 @@ class Backend:
             device = self.devices[job.device]
             if self._busy(device, except_job=job.id):
                 raise web.HTTPConflict(reason="frame_busy")
+            previous_busy = job.busy_until
             job.state, job.attempts = "transferring", job.attempts + 1
             job.busy_until = self.clock() + 180
-            await self._save(job)
+            try:
+                await _commit_transfer(self._save(job))
+            except (asyncio.CancelledError, Exception):
+                # No bytes have been sent. Restore the previous render guard.
+                job.restore_transfer_state()
+                job.busy_until = previous_busy
+                await self._save(job)
+                raise
             data = job.asset
         reply = web.StreamResponse(headers={"Content-Type": "application/octet-stream",
                                    "Content-Length": str(len(data)), "Cache-Control": "no-store"})
@@ -454,14 +476,21 @@ class Backend:
                 complete = True
             return reply
         finally:
-            async with self.lock:
-                if job.state == "transferring":
-                    job.state = "served" if complete else "ready"
-                    if complete:
-                        job.served_at = self.clock()
-                        job.expires = min(job.expires, self.clock() + 180)
-                    job.busy_until = self.clock() + device.settle
-                    await self._save(job)
+            await _commit_transfer(self._finish_transfer(job, complete))
+
+    async def _finish_transfer(self, job: Job, complete: bool) -> None:
+        async with self.lock:
+            if job.state != "transferring":
+                return
+            now = self.clock()
+            if complete:
+                job.state = "served"
+                job.served_at = now
+                job.expires = min(job.expires, now + 180)
+            else:
+                job.restore_transfer_state()
+            job.busy_until = now + self.devices[job.device].settle
+            await self._save(job)
 
     async def state(self, request: web.Request) -> web.Response:
         device = self._bridge(request)

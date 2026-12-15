@@ -2,6 +2,7 @@
 
 import asyncio
 import io
+import threading
 import wave
 from dataclasses import replace
 from pathlib import Path
@@ -9,7 +10,7 @@ from pathlib import Path
 import aiohttp
 import pytest
 from aiohttp import web
-from aiohttp.test_utils import TestClient, TestServer
+from aiohttp.test_utils import TestClient, TestServer, make_mocked_request
 
 from fraimic_backend.model import Device, MAX_AUDIO, validate_wav
 from fraimic_backend.server import Backend, create_app, create_bridge_app
@@ -343,14 +344,49 @@ async def test_disconnected_finalize_waiter_does_not_cancel_work(service):
     assert reply.status == 200
 
 
-@pytest.mark.parametrize("failures", [1, 4])
-async def test_interrupted_transfer_is_retryable_without_display_claim(service, monkeypatch, failures):
+async def test_disconnect_while_recording_transfer_still_allows_retry(service, monkeypatch):
+    backend, client, _, _ = service
+    ident = "e" * 32
+    await client.post("/bridge/delivery", headers={**AUTH, "X-Fraimic-Job": ident}, data=PANEL)
+    job = backend.jobs[ident]
+    save, loop = backend.store.save, asyncio.get_running_loop()
+    started, release = asyncio.Event(), threading.Event()
+
+    def delayed_save(record):
+        snapshot = replace(record)
+        if snapshot.state == "transferring":
+            loop.call_soon_threadsafe(started.set)
+            assert release.wait(5)
+        save(snapshot)
+
+    monkeypatch.setattr(backend.store, "save", delayed_save)
+    request = make_mocked_request("GET", "/panel", match_info={"ticket": job.asset_ticket})
+    handler = asyncio.create_task(backend.panel(request))
+    await asyncio.wait_for(started.wait(), 5)
+    handler.cancel()
+    await asyncio.sleep(0)
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await handler
+    assert job.state == "ready"
+    persisted, _, _ = await asyncio.to_thread(backend.store.load)
+    assert persisted[ident].state == "ready"
+    assert await (await client.get(f"/panel/{job.asset_ticket}")).read() == PANEL
+
+
+@pytest.mark.parametrize("failures, served", [(1, False), (4, False), (1, True)])
+async def test_interrupted_transfer_is_retryable_without_display_claim(
+    service, monkeypatch, failures, served,
+):
     from aiohttp import web
 
     backend, client, now, _ = service
     headers = {**AUTH, "X-Fraimic-Job": "e" * 32}
     await client.post("/bridge/delivery", headers=headers, data=PANEL)
     job = backend.jobs["e" * 32]
+    if served:
+        assert await (await client.get(f"/panel/{job.asset_ticket}")).read() == PANEL
+        assert job.served_at == now[0]
     write = web.StreamResponse.write
     failed = asyncio.Event()
 
@@ -367,10 +403,17 @@ async def test_interrupted_transfer_is_retryable_without_display_claim(service, 
             reply = await client.get(f"/panel/{job.asset_ticket}")
             await failed.wait()
             reply.close()
-    assert job.state == "ready" and job.served_at is None
     assert job.status()["confirmed_on_panel"] is False
+    if served:
+        assert job.state == "served" and job.served_at == now[0]
+        now[0] += DEVICE.settle + 1
+        poll = await client.get(f"/api/v1/upload/check/{DEVICE.device_key}")
+        assert not (await poll.json())["has_new_upload"]
+        return
+    assert job.served_at is None
     reply = await client.get(f"/panel/{job.asset_ticket}")
     if failures == 4:
+        assert job.state == "failed" and not job.asset
         assert reply.status == 410
         now[0] += DEVICE.settle + 1
         body = await (await client.get(f"/api/v1/upload/check/{DEVICE.device_key}")).json()
@@ -379,6 +422,23 @@ async def test_interrupted_transfer_is_retryable_without_display_claim(service, 
         return
     assert await reply.read() == PANEL
     assert job.state == "served"
+
+
+async def test_restart_during_retry_keeps_the_completed_transfer(tmp_path):
+    path = tmp_path / "state.sqlite3"
+    backend = Backend([DEVICE], "https://frame.example", path)
+    headers = {**AUTH, "X-Fraimic-Job": "b" * 32}
+    async with TestClient(TestServer(create_app(backend, include_bridge=True))) as client:
+        await client.post("/bridge/delivery", headers=headers, data=PANEL)
+        job = backend.jobs["b" * 32]
+        assert await (await client.get(f"/panel/{job.asset_ticket}")).read() == PANEL
+        job.state, job.attempts = "transferring", 2
+        await backend._save(job)
+    restarted = Backend([DEVICE], "https://frame.example", path)
+    async with TestClient(TestServer(create_app(restarted, include_bridge=True))) as client:
+        state = await (await client.get("/bridge/state", headers=AUTH)).json()
+        assert state["jobs"][0]["state"] == "served"
+        assert state["jobs"][0]["confirmed_on_panel"] is False
 
 
 async def test_restart_reconciles_processing_with_same_job_identity(tmp_path):
