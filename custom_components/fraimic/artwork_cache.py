@@ -27,6 +27,7 @@ from typing import Any
 from weakref import WeakValueDictionary
 
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 
 from .const import (
     ARTWORK_CACHE_30_DAYS,
@@ -63,6 +64,11 @@ class CachePolicy:
 def get_artwork_cache(hass: HomeAssistant) -> ArtworkCache | None:
     """Return the domain-wide cache manager, if the integration is loaded."""
     return getattr(hass, "data", {}).get(DOMAIN, {}).get(DATA_ARTWORK_CACHE)
+
+
+def _is_html(data: bytes) -> bool:
+    """Some retired image links redirect to a landing page with HTTP 200."""
+    return data[:64].lstrip().lower().startswith((b"<!doctype html", b"<html"))
 
 
 class ArtworkCache:
@@ -171,6 +177,8 @@ class ArtworkCache:
             if cached is not None:
                 return cached
             value = await loader()
+            if _is_html(value):
+                raise HomeAssistantError("Artwork source returned HTML instead of an image")
             await self.async_store_source(cache_id, entry, value)
             return value
 
@@ -188,6 +196,8 @@ class ArtworkCache:
             return None
         try:
             value = source.read_bytes()
+            if _is_html(value):
+                return None
             if time.time() - stat.st_mtime > MIN_CLEANUP_INTERVAL:
                 source.touch(exist_ok=True)
             return value

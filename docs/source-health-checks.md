@@ -23,8 +23,23 @@ Configure these repository Actions secrets for sources that use API keys:
 |---|---|---|
 | `UNSPLASH_ACCESS_KEY` | Unsplash | Explicitly skipped |
 | `PEXELS_API_KEY` | Pexels | Explicitly skipped |
-| `NASA_API_KEY` | NASA APOD | Uses the provider's public `DEMO_KEY` |
 | `SMITHSONIAN_API_KEY` | Smithsonian | Uses the provider's public `DEMO_KEY` |
+
+NASA APOD uses the [APOD Basic archive](https://api.nasa.gov/assets/files/apod/APOD-APIs-and-RSS-info.pdf#page=2)
+without a key. The check picks a random archive date, skips videos and downloads
+the image from `hdurl`. The `url` field points to the article.
+
+SMK serves most images through IIIF. Some public-domain paintings have
+a full-size JPEG on the catalog host instead. When available, a suitable
+catalog JPEG joins the random download attempts, so one working host can
+keep rotation going. An individual IIIF-only painting can still time out.
+
+The keyless museum and landscape checks use the same filters as the gallery.
+[Mia](https://github.com/artsmia/collection-elasticsearch) must allow the full
+public-domain print. The [Rijksmuseum](https://data.rijksmuseum.nl/docs/search/)
+must mark the digital image itself as public domain. [Commons](https://www.mediawiki.org/wiki/API:Imageinfo)
+photos need a usable credit, licence and sufficient resolution. A successful
+check confirms a single image, not every item in the collection.
 
 Missing required keys appear as skips in both the log and summary. A configured
 key that stops working fails like any other provider error. Secrets are passed

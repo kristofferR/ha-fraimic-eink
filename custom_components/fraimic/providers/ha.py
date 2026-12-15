@@ -46,8 +46,14 @@ def artwork_source_cache_id(
     return f"provider:{provider_key}:{item_id}:{rendition}"
 
 
+def _metadata_key(provider_key: str) -> str:
+    # Retired APOD links now serve HTML. Refresh their metadata only, so real
+    # image files and renders are still reusable under the original date ID.
+    return "apod-basic" if provider_key == "apod" else provider_key
+
+
 def _candidate_cache_id(provider_key: str, item_id: str) -> str:
-    return f"candidate:{provider_key}:{item_id}"
+    return f"candidate:{_metadata_key(provider_key)}:{item_id}"
 
 
 def _candidate_result_to_dict(candidates: list, exhausted: bool) -> dict:
@@ -221,7 +227,7 @@ async def async_browse_candidates(
         raise ArtFetchError(f"Unknown image provider: {provider_key}")
     normalized_query = (query or "").strip()
     result_key = (
-        f"gallery_{entry.entry_id}_{provider_key}_{normalized_query.casefold()}"
+        f"gallery_{entry.entry_id}_{_metadata_key(provider_key)}_{normalized_query.casefold()}"
     )
     result_cache = _gallery_cache(hass)
     cached_result = (

@@ -14,7 +14,7 @@ from collections.abc import Awaitable, Callable
 from typing import Any
 
 from ..const import MAX_SOURCE_BYTES, MAX_SOURCE_PIXELS
-from .base import ArtCandidate, ArtFetchError, ArtImage, ArtProvider, FetchRequest
+from .base import ArtCandidate, ArtFetchError, ArtImage, ArtNotFoundError, ArtProvider, FetchRequest
 from .curation import acceptable_for_fit, aspect_score
 
 _LOGGER = logging.getLogger(__name__)
@@ -43,17 +43,23 @@ async def async_fetch_json(
     """Fetch and parse one throttled provider JSON endpoint."""
     await cache.async_throttle(key, min_interval)
     request = getattr(session, method)
-    resp = await request(
-        url,
-        headers=headers or {},
-        timeout=timeout,
-        **request_kwargs,
-    )
+    try:
+        resp = await request(
+            url,
+            headers=headers or {},
+            timeout=timeout,
+            **request_kwargs,
+        )
+    except TimeoutError as err:
+        raise ArtFetchError(f"{error_label} timed out after {timeout:g}s") from err
     async with resp:
         if resp.status != 200:
-            raise ArtFetchError(f"{error_label} returned HTTP {resp.status}")
+            error = ArtNotFoundError if resp.status in {404, 410} else ArtFetchError
+            raise error(f"{error_label} returned HTTP {resp.status}")
         try:
             return await resp.json(**(json_kwargs or {}))
+        except TimeoutError as err:
+            raise ArtFetchError(f"{error_label} timed out after {timeout:g}s") from err
         except Exception as err:  # noqa: BLE001 - JSON parser errors vary
             raise ArtFetchError(f"{error_label} returned invalid JSON: {err}") from err
 
@@ -79,17 +85,19 @@ async def async_download(session: Any, url: str, headers: dict[str, str]) -> byt
     """Download one image with the shared size cap."""
     try:
         resp = await session.get(url, headers=headers, timeout=DOWNLOAD_TIMEOUT)
+        async with resp:
+            if resp.status != 200:
+                raise ArtFetchError(f"Downloading {url} returned HTTP {resp.status}")
+            try:
+                return await read_capped(resp.content)
+            except ValueError as err:
+                raise ArtFetchError(f"Image at {url} exceeds the size cap") from err
+    except ArtFetchError:
+        raise
+    except TimeoutError as err:
+        raise ArtFetchError(f"Image download timed out after {DOWNLOAD_TIMEOUT:g}s") from err
     except Exception as err:  # noqa: BLE001 - network layer varies
         raise ArtFetchError(f"Could not download {url}: {err}") from err
-    async with resp:
-        if resp.status != 200:
-            raise ArtFetchError(f"Downloading {url} returned HTTP {resp.status}")
-        try:
-            return await read_capped(resp.content)
-        except ValueError as err:
-            raise ArtFetchError(f"Image at {url} exceeds the size cap") from err
-        except Exception as err:  # noqa: BLE001 - response stream errors vary
-            raise ArtFetchError(f"Could not download {url}: {err}") from err
 
 
 async def async_download_candidate(

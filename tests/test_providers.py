@@ -1,8 +1,7 @@
 """Tests for the online image providers (pure parsing/curation/engine).
 
-Fixtures under tests/fixtures/providers/ are trimmed real API responses
-captured 2026-07-05 (smk/nasa/smithsonian: 2026-07-10). No network is
-touched: the engine runs against a hand-rolled fake session.
+Fixtures are trimmed API responses from July 2026 and December 2026
+(APOD, Mia, Rijksmuseum and Commons landscapes). No network is touched.
 """
 
 from __future__ import annotations
@@ -11,6 +10,7 @@ import asyncio
 import json
 import sys
 import types
+from datetime import date, timedelta
 from pathlib import Path
 
 import pytest
@@ -23,6 +23,9 @@ engine = load("providers.engine")
 met = load("providers.met")
 aic = load("providers.aic")
 cleveland = load("providers.cleveland")
+mia = load("providers.mia")
+rijksmuseum = load("providers.rijksmuseum")
+landscapes = load("providers.landscapes")
 wikimedia = load("providers.wikimedia")
 bing = load("providers.bing")
 apod = load("providers.apod")
@@ -110,13 +113,31 @@ def test_parse_bing_archive_rewrites_uhd() -> None:
     assert candidates[0].width == 3840
 
 
-def test_parse_apod_filters_videos() -> None:
-    image_item = _fixture("apod.json")
-    video_item = {**image_item, "media_type": "video"}
-    assert len(apod.parse_apod_items([image_item, video_item])) == 1
-    candidate = apod.parse_apod_items(image_item)[0]
-    assert candidate.image_url == (image_item.get("hdurl") or image_item["url"])
-    assert "APOD" in candidate.attribution
+def test_apod_separates_images_from_articles_and_decodes_credits() -> None:
+    item = _fixture("apod.json")
+    candidates = apod.parse_apod_items([
+        item,
+        {**item, "media_type": "video"},
+        {**item, "media_type": "iframe"},
+        {**item, "hdurl": None},
+    ])
+    assert len(candidates) == 1
+    candidate = candidates[0]
+    assert candidate.item_id == "2026-07-04"
+    assert candidate.image_url == item["hdurl"]
+    assert candidate.thumb_url == (
+        "https://assets.science.nasa.gov/dynamicimage/assets/science/cds/"
+        "apod/apod/2026/july/PIA00621.jpg?w=480&h=480&fit=clip"
+    )
+    assert candidate.extra["source_url"] == item["permalink"]
+    assert candidate.artist == "Mars Pathfinder, JPL, NASA"
+    assert candidate.artist in candidate.attribution
+    assert "<" not in candidate.attribution
+
+    item.update(credit="JPL &amp; NASA", copyright=None, title="Ice &amp; Dust")
+    candidate = apod.parse_apod_items(item)[0]
+    assert candidate.title == "Ice & Dust"
+    assert candidate.artist == "JPL & NASA"
 
 
 def test_parse_smk_item() -> None:
@@ -515,6 +536,143 @@ class SpyCache(cache_mod.ProviderCache):
 
     async def async_throttle(self, key: str, min_interval: float) -> None:
         self.throttles.append((key, min_interval))
+
+
+def test_provider_timeouts_identify_the_failing_stage() -> None:
+    class StalledSession:
+        async def get(self, *args, **kwargs):
+            raise TimeoutError()
+
+    with pytest.raises(base.ArtFetchError, match="SMK search timed out after 20s"):
+        _run(smk.SmkProvider().async_candidates(StalledSession(), SpyCache(), REQUEST, 1))
+
+    class StalledImage(FakeResponse):
+        async def read(self, _n=-1):
+            raise TimeoutError()
+
+    session = FakeSession()
+    session.add("https://x/image", StalledImage())
+    with pytest.raises(base.ArtFetchError, match="Image download timed out after 45s"):
+        _run(engine.async_download(session, "https://x/image", {}))
+
+
+def test_mia_search_and_saved_print_use_the_same_public_renditions() -> None:
+    item = _fixture("mia.json")
+    hits = [{"_source": {**item, "restricted": 1}}, {"_source": item}]
+    session = FakeSession()
+    session.add(f"{mia.API}/random/art", FakeResponse(payload=hits))
+    session.add(f"{mia.API}/id/7505", FakeResponse(payload=item))
+    request = base.FetchRequest(1600, 1200, query='Hokusai "OR" Fuji')
+    provider = mia.MiaProvider()
+    cache = SpyCache()
+    candidate, = _run(provider.async_candidates(session, cache, request, 8))
+    assert session.calls[0]["params"]["q"].endswith('AND "Hokusai" AND "OR" AND "Fuji"')
+    assert candidate == _run(provider.async_by_id(session, cache, "7505", REQUEST))
+    assert candidate.image_url.endswith("/007000/500/00/7505/mia_7021684_full.jpg")
+    assert candidate.thumb_url.endswith("mia_7021684_400.jpg")
+    assert candidate.width == 9396 and candidate.height == 6503
+    assert "Hokusai" in candidate.attribution
+    item["Rights_Image_Display"] = "Thumbnail"
+    with pytest.raises(base.ArtFetchError):
+        _run(provider.async_by_id(session, cache, "7505", REQUEST))
+
+
+def test_rijksmuseum_resolves_artist_then_title_and_checks_the_image_rights() -> None:
+    item = _fixture("rijksmuseum.json")
+    session = FakeSession()
+    search = f"{rijksmuseum.API}/search/collection"
+    session.add(search, FakeResponse(payload={"orderedItems": []}))
+    session.add(search, FakeResponse(payload={"orderedItems": [{"id": item["id"]}]}))
+    session.add(f"{rijksmuseum.API}/200108369", FakeResponse(payload=item))
+    provider = rijksmuseum.RijksmuseumProvider()
+    cache = SpyCache()
+    request = base.FetchRequest(1600, 1200, query="The Milkmaid")
+    candidate, = _run(provider.async_candidates(session, cache, request, 8))
+    assert session.calls[0]["params"]["creator"] == "The Milkmaid"
+    assert session.calls[1]["params"]["title"] == "The Milkmaid"
+    assert session.calls[2]["params"] == {"_profile": "la-framed"}
+    assert candidate.title == "The Milkmaid"
+    assert candidate.artist == "Johannes Vermeer"
+    assert candidate.extra["year"] == "c. 1660"
+    assert candidate.image_url == "https://iiif.micr.io/QkOGy/full/!2400,2400/0/default.jpg"
+    assert candidate.thumb_url.endswith("/!480,480/0/default.jpg")
+    assert candidate.extra["source_url"].startswith("https://www.rijksmuseum.nl/")
+    assert _run(provider.async_by_id(session, cache, "200108369", REQUEST)) == candidate
+    assert len(session.calls) == 3
+
+    image = item["subject_of"][0]["digitally_carried_by"][0]
+    item["referred_to_by"] = image.pop("referred_to_by")
+    with pytest.raises(base.ArtFetchError):
+        _run(provider.async_by_id(session, SpyCache(), "200108369", REQUEST))
+
+
+def test_rijksmuseum_skips_removed_search_hits_but_reports_outages() -> None:
+    provider = rijksmuseum.RijksmuseumProvider()
+    session = FakeSession()
+    item = _fixture("rijksmuseum.json")
+    ids = [item["id"], rijksmuseum.ID_PREFIX + "1", rijksmuseum.ID_PREFIX + "2"]
+    session.add(f"{rijksmuseum.API}/search/collection", FakeResponse(
+        payload={"orderedItems": [{"id": ident} for ident in ids]},
+    ))
+    session.add(f"{rijksmuseum.API}/200108369", FakeResponse(payload=item))
+    missing = FakeResponse(status=404)
+    session.add(f"{rijksmuseum.API}/1", missing)
+    session.add(f"{rijksmuseum.API}/2", FakeResponse(status=410))
+    found, = _run(provider.async_candidates(session, SpyCache(), REQUEST, 8))
+    assert found.item_id == "200108369"
+    with pytest.raises(base.ArtFetchError, match="404"):
+        _run(provider.async_by_id(session, SpyCache(), "1", REQUEST))
+    missing.status = 503
+    with pytest.raises(base.ArtFetchError, match="503"):
+        _run(provider.async_candidates(session, SpyCache(), REQUEST, 8))
+
+
+def test_landscape_folders_follow_continuations_and_keep_stable_photo_ids() -> None:
+    item = _fixture("landscape.json")
+    next_page = {"continue": "gcmcontinue||", "gcmcontinue": "file|next"}
+    first = {"query": {"pages": [{"pageid": 1}]}, "continue": next_page}
+    second = {"query": {"pages": [item]}}
+    session = FakeSession()
+    session.add(landscapes.API, FakeResponse(payload=first))
+    session.add(landscapes.API, FakeResponse(payload=second))
+    provider = landscapes.LandscapesProvider()
+    cache = SpyCache()
+    root = _run(provider.async_browse(session, cache, "", REQUEST))
+    assert base.BrowseFolder("norway", "Norway") in root.folders
+    with pytest.raises(base.ArtFetchError):
+        _run(provider.async_browse(session, cache, "unknown", REQUEST))
+    assert not session.requests
+
+    page = _run(provider.async_browse(session, cache, "norway", REQUEST))
+    photo, = page.candidates
+    assert session.calls[0]["params"]["gcmtitle"].endswith("landscapes in Norway")
+    assert session.calls[1]["params"]["gcmcontinue"] == "file|next"
+    assert photo.artist == "Ximonic (Simo Räsänen)"
+    assert photo.license == "CC BY-SA 4.0"
+    assert photo.license in photo.attribution
+    assert "/3840px-" in photo.image_url and "/500px-" in photo.thumb_url
+    assert (photo.width, photo.height) == (3840, 2561)
+    request = base.FetchRequest(1600, 1200, query="Norway")
+    assert _run(provider.async_candidates(session, cache, request, 8)) == [photo]
+    assert len(session.requests) == 2
+    assert _run(provider.async_by_id(session, SpyCache(), "126031088", REQUEST)) == photo
+    assert session.calls[-1]["params"]["pageids"] == "126031088"
+
+
+def test_landscapes_require_a_usable_photo_credit_and_licence() -> None:
+    item = _fixture("landscape.json")
+    info = item["imageinfo"][0]
+    info["width"] = 2000
+    info["height"] = 1500
+    assert landscapes.parse_landscape(item).image_url == info["url"]
+    metadata = info["extmetadata"]
+    metadata["Attribution"] = {"value": "Credit <b>A &amp; B</b>"}
+    assert landscapes.parse_landscape(item).artist == "Credit A & B"
+    metadata["Attribution"]["value"] = "Contact " + "text " * 100
+    assert landscapes.parse_landscape(item) is None
+    del metadata["Attribution"]
+    metadata["LicenseShortName"]["value"] = "GFDL"
+    assert landscapes.parse_landscape(item) is None
 
 
 def test_engine_returns_first_acceptable_candidate() -> None:
@@ -1021,43 +1179,46 @@ def test_aic_pool_total_is_cached_across_calls() -> None:
     assert len(session.calls) == 3
 
 
-def test_apod_uses_encoded_params_and_conservative_demo_key_throttle() -> None:
+def test_apod_pages_through_a_random_archive_date_without_a_key() -> None:
     session = FakeSession()
-    session.add(apod.APOD_URL, FakeResponse(payload=[_fixture("apod.json")]))
+    item = _fixture("apod.json")
+    days = [
+        {**item, "date": (date(2026, 7, 4) - timedelta(days=offset)).isoformat()}
+        for offset in range(50)
+    ]
+    days[0]["media_type"] = "video"
+    for page in (days[:25], days[25:]):
+        session.add(apod.APOD_URL, FakeResponse(payload=page))
     cache = SpyCache()
     provider = apod.ApodProvider()
-    provider.min_interval = 0
+    request = base.FetchRequest(1600, 1200, api_key="legacy-key")
+    candidates = _run(provider.async_candidates(session, cache, request, 40))
 
-    candidates = _run(provider.async_candidates(session, cache, REQUEST, 1))
+    assert len({candidate.item_id for candidate in candidates}) == 40
+    assert all(candidate.item_id != days[0]["date"] for candidate in candidates)
+    assert session.requests == ["https://science.nasa.gov/wp-json/wp/v2/apod-basic"] * 2
+    end = session.calls[0]["params"]["date_to"]
+    assert len(end) == 6 and end.isdigit()
+    assert [call["params"] for call in session.calls] == [
+        {"date_to": end, "page": page, "per_page": 25} for page in (1, 2)
+    ]
+    assert "legacy-key" not in str(session.calls)
+    assert cache.throttles == [(provider.key, provider.min_interval)] * 2
 
-    assert len(candidates) == 1
-    assert session.calls[0]["url"] == apod.APOD_URL
-    assert session.calls[0]["params"] == {"api_key": apod.DEMO_KEY, "count": 4}
-    assert cache.throttles == [(provider.key, 0)]
 
-    cached = _run(provider.async_candidates(session, cache, REQUEST, 1))
-
-    assert cached == candidates
-    assert len(session.calls) == 1
-
-
-def test_apod_personal_key_keeps_normal_provider_throttle() -> None:
+def test_apod_resolves_only_the_date_requested() -> None:
     session = FakeSession()
-    session.add(apod.APOD_URL, FakeResponse(payload=[_fixture("apod.json")]))
+    session.add(apod.APOD_URL, FakeResponse(payload=_fixture("apod.json")))
     cache = SpyCache()
     provider = apod.ApodProvider()
-    provider.min_interval = 0
-    request = base.FetchRequest(
-        target_width=REQUEST.target_width,
-        target_height=REQUEST.target_height,
-        api_key="abc&123",
-    )
-
-    candidates = _run(provider.async_candidates(session, cache, request, 1))
-
-    assert len(candidates) == 1
-    assert session.calls[0]["params"] == {"api_key": "abc&123", "count": 4}
-    assert cache.throttles == [(provider.key, 0)]
+    candidate = _run(provider.async_by_id(session, cache, "2026-07-04", REQUEST))
+    assert candidate.item_id == "2026-07-04"
+    assert session.requests == [f"{apod.APOD_URL}/260704"]
+    with pytest.raises(base.ArtFetchError):
+        _run(provider.async_by_id(session, cache, "2026-07-05", REQUEST))
+    with pytest.raises(base.ArtFetchError):
+        _run(provider.async_by_id(session, cache, "2026-02-31", REQUEST))
+    assert len(session.calls) == 2
 
 
 def test_smk_candidates_use_random_offset_and_cache_total(
@@ -1086,10 +1247,36 @@ def test_smk_candidates_use_random_offset_and_cache_total(
 
     assert candidates and all(c.provider == "smk" for c in candidates)
     assert "rows=1" in session.calls[0]["url"]  # pool-total probe
-    assert "offset=41&rows=2" in session.calls[1]["url"]
+    assert "offset=41&rows=40" in session.calls[1]["url"]
 
     _run(provider.async_candidates(session, cache, REQUEST, 2))
     assert len(session.calls) == 3  # total probe not repeated
+
+
+def test_smk_can_deliver_catalog_jpegs_when_the_iiif_host_is_down(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    search = _fixture("smk_search.json")
+    url = "https://api.smk.dk/api/v1/thumbnail/6d720d0f-e554-4f24-aae7-7693e872e4c4.jpg"
+    item = {
+        "object_number": "KMS3109", "public_domain": True,
+        "image_native": url, "image_thumbnail": url,
+        "image_width": 1600, "image_height": 1246,
+    }
+    search["items"].append(item)
+    session = FakeSession()
+    session.add(smk.SEARCH_URL, FakeResponse(payload=search))
+    session.add("https://iip.smk.dk/", FakeResponse(status=503))
+    session.add(url, FakeResponse(body=_png(1600, 1246)))
+    monkeypatch.setattr(smk.random, "shuffle", lambda items: None)
+    image = _run(engine.async_pick_and_download(
+        smk.SmkProvider(), session, SpyCache(), base.FetchRequest(1600, 1200, fit="contain"),
+        dims_of=_dims_from_png, max_downloads=2,
+    ))
+    assert image.candidate.item_id == "KMS3109"
+    assert session.requests[-1] == url
+    assert smk.parse_smk_item({**item, "public_domain": False}) is None
+    assert smk.parse_smk_item({**item, "image_width": 300}) is None
 
 
 def test_nasa_candidates_probe_total_then_fetch_random_page(
@@ -1219,7 +1406,10 @@ def test_browse_selection_survives_provider_cache_eviction(
     aiohttp.ClientError = OSError
     aiohttp_client = types.ModuleType("homeassistant.helpers.aiohttp_client")
     aiohttp_client.async_get_clientsession = lambda _hass: None
+    artwork_cache = types.ModuleType("fraimic.artwork_cache")
+    artwork_cache.get_artwork_cache = lambda _hass: None
 
+    monkeypatch.setitem(sys.modules, "fraimic.artwork_cache", artwork_cache)
     monkeypatch.setitem(sys.modules, "homeassistant", homeassistant)
     monkeypatch.setitem(sys.modules, "homeassistant.core", core)
     monkeypatch.setitem(sys.modules, "homeassistant.exceptions", exceptions)
@@ -1353,6 +1543,8 @@ def test_shuffle_and_availability() -> None:
 
     entry = SimpleNamespace(options={})
     keys = providers_pkg.available_provider_keys(entry)
+    assert tuple(providers_pkg.PROVIDERS) == load("const").PROVIDER_KEYS
+    assert {"mia", "rijksmuseum", "landscapes"} <= set(keys)
     assert {"met", "aic", "cleveland", "smk"} <= set(keys)
     assert "reframed" in keys
     assert "wallhaven" in keys

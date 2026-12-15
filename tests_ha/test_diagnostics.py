@@ -10,7 +10,7 @@ from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import HomeAssistant
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
-from custom_components.fraimic.const import CONF_CLOUD_EMAIL
+from custom_components.fraimic.const import CONF_CLOUD_EMAIL, CONF_NASA_API_KEY
 from custom_components.fraimic.diagnostics import async_get_config_entry_diagnostics
 
 from .conftest import DEVICE_KEY, HOST, setup_entry
@@ -63,12 +63,17 @@ async def test_diagnostics_scrub_credentials_from_frame_logs(
         version=config_entry.version,
         unique_id=DEVICE_KEY,
         data=dict(config_entry.data),
-        options={**config_entry.options, CONF_CLOUD_EMAIL: email},
+        options={
+            **config_entry.options,
+            CONF_CLOUD_EMAIL: email,
+            CONF_NASA_API_KEY: "legacy-apod-key",
+        },
     )
     await setup_entry(hass, entry)
 
     result = await async_get_config_entry_diagnostics(hass, entry)
 
+    assert result["entry"]["options"][CONF_NASA_API_KEY] == "**REDACTED**"
     assert result["logs"]["current"] == [
         "albums: GET /api/v1/albums/**REDACTED** -> 200",
         "cloud: signed in as **REDACTED**",

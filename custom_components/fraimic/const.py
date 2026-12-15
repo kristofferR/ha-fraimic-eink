@@ -338,18 +338,14 @@ MIN_NEW_SCREEN_INTERVAL: Final = 1800
 DEFAULT_SCREEN_INTERVAL: Final = 6 * 3600
 
 # Online image providers ("art frame" mode).
-# Keyless: four museums (CC0/public-domain masterpieces), Reframed Gallery,
-# Wallhaven's SFW wallpaper catalogue, Wellcome Collection
-# (illustration/archive), Wikimedia picture of the day, Bing image of the day
-# (unofficial; personal use), NASA APOD and the NASA Image Library
-# (DEMO_KEY/keyless tiers suffice for daily use), Lorem Picsum (random demo
-# photos). Smithsonian works on DEMO_KEY; a free api.data.gov key raises its
-# limit.
+# Keep the service and screen schemas in sync with the provider registry.
 PROVIDER_KEYS: Final = (
     "met",
     "aic",
     "cleveland",
     "smk",
+    "mia",
+    "rijksmuseum",
     "reframed",
     "wallhaven",
     "smithsonian",  # optional free api.data.gov key (frame options)
@@ -358,6 +354,7 @@ PROVIDER_KEYS: Final = (
     "bing",
     "apod",
     "nasa",
+    "landscapes",
     "picsum",
     "unsplash",  # requires a free API key (frame options)
     "pexels",  # requires a free API key (frame options)
@@ -372,7 +369,7 @@ MIN_ART_SHORT_EDGE: Final = 1000
 MAX_COVER_CROP: Final = 0.2
 
 # Optional provider API keys (entry options).
-CONF_NASA_API_KEY: Final = "nasa_api_key"
+CONF_NASA_API_KEY: Final = "nasa_api_key"  # Redact legacy entries in diagnostics.
 CONF_SMITHSONIAN_KEY: Final = "smithsonian_api_key"
 CONF_UNSPLASH_KEY: Final = "unsplash_access_key"
 CONF_PEXELS_KEY: Final = "pexels_api_key"

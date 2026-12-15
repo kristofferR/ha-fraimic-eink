@@ -11,11 +11,14 @@ from .apod import ApodProvider
 from .base import ArtProvider
 from .bing import BingProvider
 from .cleveland import ClevelandProvider
+from .landscapes import LandscapesProvider
 from .met import MetProvider
+from .mia import MiaProvider
 from .nasa import NasaImagesProvider
 from .pexels import PexelsProvider
 from .picsum import PicsumProvider
 from .reframed import ReframedProvider
+from .rijksmuseum import RijksmuseumProvider
 from .smithsonian import SmithsonianProvider
 from .smk import SmkProvider
 from .unsplash import UnsplashProvider
@@ -30,6 +33,8 @@ PROVIDERS: dict[str, ArtProvider] = {
         AicProvider(),
         ClevelandProvider(),
         SmkProvider(),
+        MiaProvider(),
+        RijksmuseumProvider(),
         ReframedProvider(),
         WallhavenProvider(),
         SmithsonianProvider(),
@@ -38,11 +43,13 @@ PROVIDERS: dict[str, ArtProvider] = {
         BingProvider(),
         ApodProvider(),
         NasaImagesProvider(),
+        LandscapesProvider(),
         PicsumProvider(),
         UnsplashProvider(),
         PexelsProvider(),
     )
 }
+
 
 def get_provider(key: str) -> ArtProvider | None:
     return PROVIDERS.get(key)

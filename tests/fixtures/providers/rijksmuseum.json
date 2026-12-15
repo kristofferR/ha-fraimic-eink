@@ -1,0 +1,35 @@
+{
+  "id": "https://id.rijksmuseum.nl/200108369",
+  "identified_by": [
+    {"type": "Identifier", "content": "SK-A-2344", "language": []},
+    {"type": "Name", "content": "Het melkmeisje", "language": [{"id": "http://vocab.getty.edu/aat/300388256"}]},
+    {"type": "Name", "content": "The Milkmaid", "language": [{"id": "http://vocab.getty.edu/aat/300388277"}]}
+  ],
+  "produced_by": {
+    "part": [{
+      "referred_to_by": [
+        {
+          "content": "painter: Johannes Vermeer",
+          "classified_as": [{"id": "http://vocab.getty.edu/aat/300435416"}],
+          "language": [{"id": "http://vocab.getty.edu/aat/300388277"}]
+        },
+        {
+          "content": "Johannes Vermeer",
+          "classified_as": [{"id": "http://vocab.getty.edu/aat/300435417"}],
+          "language": [{"id": "http://vocab.getty.edu/aat/300388277"}]
+        }
+      ]
+    }],
+    "timespan": {"identified_by": [{"content": "c. 1660"}]}
+  },
+  "subject_of": [
+    {"digitally_carried_by": [{
+      "access_point": [{"id": "https://iiif.micr.io/QkOGy/full/max/0/default.jpg"}],
+      "referred_to_by": [{"content": "https://creativecommons.org/publicdomain/mark/1.0/"}]
+    }]},
+    {"digitally_carried_by": [{
+      "access_point": [{"id": "https://www.rijksmuseum.nl/nl/collectie/object/SK-A-2344--42dd0e658c2979aec8e144d2357c55c0"}],
+      "referred_to_by": []
+    }]}
+  ]
+}

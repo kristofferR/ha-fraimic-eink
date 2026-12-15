@@ -508,13 +508,22 @@ preview outside the Fraimic sidebar.
 
 ## Artwork sources
 
-Keyless sources include The Met, Art Institute of Chicago, Cleveland Museum of
-Art, SMK, Smithsonian, Wellcome, Reframed, Wallhaven,
-Wikimedia picture of the day, Bing, NASA APOD, NASA Image Library, and Lorem Picsum.
-`shuffle` selects any available source.
+Choose a source in the gallery or use its ID in `fraimic.show_online_image`.
+`shuffle` selects any available source. These collections need no API key.
 
-Optional Unsplash and Pexels keys enable additional photography sources. NASA
-APOD and Smithsonian work with demo keys; personal keys raise their limits.
+| Source | ID | Try it |
+|---|---|---|
+| [Japanese woodblocks (Mia)](https://collections.artsmia.org/art/7505) | `mia` | Search for Hokusai or Hiroshige in the Minneapolis Institute of Art's public-domain prints. |
+| [Rijksmuseum](https://www.rijksmuseum.nl/en/collection) | `rijksmuseum` | Search paintings by artist, then by title if the artist search is empty. Random picks sample a decade from the 1600s to the 1800s. |
+| [Featured landscapes](https://commons.wikimedia.org/wiki/Category:Featured_pictures_of_landscapes_in_Norway) | `landscapes` | Browse Wikimedia Commons photos by country, or use a country name such as `Norway` as the action's query. |
+
+Other keyless sources include The Met, Art Institute of Chicago, Cleveland
+Museum of Art, SMK, Smithsonian, Wellcome, Reframed, Wallhaven, Wikimedia
+picture of the day, Bing, NASA APOD, NASA Image Library, and Lorem Picsum.
+
+Optional Unsplash and Pexels keys enable additional photography sources.
+Both NASA sources work without a key. Smithsonian uses a demo key by default
+and accepts a personal key for higher limits.
 Configure keys and the default source for the **New artwork** button in the
 frame's options. Source availability and usage rights vary; consult the original
 artwork's attribution and licence.
