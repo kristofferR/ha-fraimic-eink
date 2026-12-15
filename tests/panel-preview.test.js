@@ -9,7 +9,8 @@ function harness({ bytes = 100, deferred = false } = {}) {
   let Panel, nextTimer = 0;
   runInNewContext(source, {
     HTMLElement: class {}, customElements: { define: (_name, cls) => { Panel = cls; } },
-    URLSearchParams, AbortController,
+    URLSearchParams, AbortController, queueMicrotask, window: { devicePixelRatio: 2 },
+    ResizeObserver: class { observe() {} disconnect() {} },
     setTimeout: (callback) => { const id = ++nextTimer; timers.set(id, callback); return id; },
     clearTimeout: (id) => timers.delete(id),
     createImageBitmap: async () => {
@@ -45,6 +46,70 @@ function harness({ bytes = 100, deferred = false } = {}) {
 }
 
 const mode = (request) => new URL(request.key, "http://test").searchParams.get("mode");
+
+test("a portrait without catalog dimensions gets a frame-shaped crop when the image loads", async () => {
+  const { panel } = harness();
+  const image = Object.assign(new EventTarget(), {
+    isConnected: true, naturalWidth: 0, naturalHeight: 0,
+  });
+  const viewport = { querySelector: () => image };
+  Object.assign(panel, {
+    _frames: [{ id: "frame", width: 1600, height: 1200 }],
+    _cropDrafts: new Map(), _detailGeneration: 0,
+    _api: async () => ({ width: 4, height: 3, dimensions_known: false }),
+    _findItem() {}, _openModal() {}, _renderDetailModal() {}, _sizeArtworkPreview() {},
+    shadowRoot: {
+      querySelector: (selector) => selector === "[data-artwork-viewport]" ? viewport : null,
+      querySelectorAll: () => [],
+    },
+  });
+  const open = async () => {
+    await panel._openDetail("rijksmuseum", "200108369");
+    panel._bindDetailModal();
+  };
+  await open();
+  panel._adjustCrop("in");
+  expect(panel._detailOptions.crop).toBeNull();
+  expect(new URL(panel._detailPreview.wanted, "http://test").searchParams.has("crop")).toBe(false);
+  Object.assign(image, { naturalWidth: 2155, naturalHeight: 2400 });
+  image.dispatchEvent(new Event("load"));
+  expect(panel._detailSourceRatio).toBeCloseTo(2155 / 2400);
+  const [left, top, right, bottom] = panel._detailOptions.crop;
+  expect((right - left) * 2155 / ((bottom - top) * 2400)).toBeCloseTo(4 / 3);
+  expect(top + bottom).toBeCloseTo(1);
+
+  const draft = [0, .1, 1, .6];
+  panel._setDetailCrop(draft);
+  image.complete = true;
+  await open();
+  expect(panel._detail.dimensions_known).toBe(true);
+  expect(panel._detailOptions.crop).toEqual(draft);
+});
+
+test("fitted previews resample the native dots on resize and keep 1:1 inspection exact", () => {
+  const { panel } = harness();
+  delete panel._paintDetailPreview;
+  const draws = [];
+  const context = { drawImage(...args) { draws.push(args); } };
+  const bounds = { width: 412, height: 309 };
+  const canvas = {
+    style: {}, dataset: {}, getContext: () => context, getBoundingClientRect: () => bounds,
+  };
+  panel.shadowRoot = { querySelector: (selector) => selector.endsWith("canvas") ? canvas : { dataset: {} } };
+  const image = { width: 1600, height: 1200 };
+  panel._detailPreview = { bitmap: { key: "art", image }, wanted: "art", errors: new Map() };
+  panel._previewEnabled = true;
+  panel._previewScale = "fit";
+  panel._paintDetailPreview();
+  expect(context.imageSmoothingQuality).toBe("high");
+  panel._paintDetailPreview();
+  Object.assign(bounds, { width: 320, height: 240 });
+  panel._paintDetailPreview();
+  panel._previewScale = "pixels";
+  panel._paintDetailPreview();
+  expect(draws).toEqual([[image, 0, 0, 824, 618], [image, 0, 0, 640, 480], [image, 0, 0, 1600, 1200]]);
+  expect(canvas.style.imageRendering).toBe("pixelated");
+});
 
 test("player uses polled frame data for missed wakes and LAN actions", () => {
   const { panel } = harness();

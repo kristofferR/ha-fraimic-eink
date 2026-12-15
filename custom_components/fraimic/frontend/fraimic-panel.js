@@ -2086,8 +2086,8 @@ class FraimicPanel extends HTMLElement {
       if (generation !== this._detailGeneration || !this._modal) return;
       this._detail = { ...detail, source, itemId };
       const key = this._cropKey(source, itemId, this._selectedFrameId);
-      const crop = this._cropDrafts.get(key) || detail.saved_crop || this._defaultCrop(detail, this._frame);
-      this._cropDrafts.set(key, crop);
+      const crop = this._cropDrafts.get(key) || detail.saved_crop ||
+        (detail.dimensions_known === false ? null : this._defaultCrop(detail, this._frame));
       this._detailOptions = { fit: "cover", mode: "auto", tone: "balanced", crop };
       this._previewEnabled = false;
       this._previewScale = "fit";
@@ -2099,8 +2099,9 @@ class FraimicPanel extends HTMLElement {
     const detail = this._detail;
     if (!detail) return;
     const options = this._detailOptions;
-    const crop = this._rotateCrop(options.crop, detail.saved_rotation);
-    const cropWindow = `<div class="crop-window${options.fit === "cover" ? "" : " fixed"}" data-crop-window data-label="Visible on ${h(this._frame.name)}" style="${this._cropStyle(options.fit === "cover" ? crop : [0, 0, 1, 1])}"><canvas role="img" aria-label="Selected crop with tone and dithering applied" hidden></canvas><span class="crop-preview-status" data-crop-preview-status hidden></span>${options.fit === "cover" ? '<span class="crop-resize" data-crop-resize></span>' : ""}</div>`;
+    const crop = this._rotateCrop(this._editorCrop, detail.saved_rotation);
+    const editable = options.fit === "cover" && detail.dimensions_known !== false;
+    const cropWindow = `<div class="crop-window${editable ? "" : " fixed"}" data-crop-window data-label="Visible on ${h(this._frame.name)}" style="${this._cropStyle(options.fit === "cover" ? crop : [0, 0, 1, 1])}"><canvas role="img" aria-label="Selected crop with tone and dithering applied" hidden></canvas><span class="crop-preview-status" data-crop-preview-status hidden></span>${editable ? '<span class="crop-resize" data-crop-resize></span>' : ""}</div>`;
     const relatedFrame = this._frames.filter((frame) => frame.id !== this._selectedFrameId).sort((a, b) => this._fitDifference(detail, a) - this._fitDifference(detail, b))[0];
     const sourceHref = this._safeHref(detail.source_page_url);
     const artAspect = options.fit === "cover" ? this._detailSourceRatio : this._frameAspect;
@@ -2113,7 +2114,7 @@ class FraimicPanel extends HTMLElement {
       <div class="detail-workspace">
         <div class="detail-section-head"><h3>${h(this._frame.name)}</h3><span class="spacer"></span><span class="counter">${h(this._frame.width)} × ${h(this._frame.height)}${this._panelPpi ? ` · ${this._panelPpi} PPI` : ""}</span></div>
         <div class="artwork-viewport${this._previewEnabled && this._previewScale !== "fit" ? " zoomed" : ""}" data-artwork-viewport><div class="crop-stage" style="--art-aspect:${artAspect};--art-rotation:${detail.saved_rotation || 0}deg"><img ${this._imageAttrs(detail.image_url, `${detail.title}${detail.artist ? `, ${detail.artist}` : ""}`)} style="object-fit:${options.fit === "contain" ? "contain" : "fill"}">${cropWindow}</div></div>
-        ${options.fit === "cover" ? `<div class="crop-tools"><button class="btn small" data-crop-command="reset"><ha-icon icon="mdi:restore"></ha-icon> Reset</button><button class="btn small" data-crop-command="centre"><ha-icon icon="mdi:image-filter-center-focus"></ha-icon> Centre</button><button class="btn small" data-crop-command="in"><ha-icon icon="mdi:magnify-plus-outline"></ha-icon> Zoom in</button><button class="btn small" data-crop-command="out"><ha-icon icon="mdi:magnify-minus-outline"></ha-icon> Zoom out</button></div><p class="crop-hint"><ha-icon icon="mdi:cursor-move"></ha-icon> Drag the crop to choose what stays inside the frame.</p>` : `<p class="crop-hint">${h(fitNotes[options.fit])}.</p>`}
+        ${editable ? `<div class="crop-tools"><button class="btn small" data-crop-command="reset"><ha-icon icon="mdi:restore"></ha-icon> Reset</button><button class="btn small" data-crop-command="centre"><ha-icon icon="mdi:image-filter-center-focus"></ha-icon> Centre</button><button class="btn small" data-crop-command="in"><ha-icon icon="mdi:magnify-plus-outline"></ha-icon> Zoom in</button><button class="btn small" data-crop-command="out"><ha-icon icon="mdi:magnify-minus-outline"></ha-icon> Zoom out</button></div><p class="crop-hint"><ha-icon icon="mdi:cursor-move"></ha-icon> Drag the crop to choose what stays inside the frame.</p>` : `<p class="crop-hint">${h(fitNotes[options.fit])}.</p>`}
         ${this._detailPreviewTemplate()}
       </div>
       <aside class="detail-inspector" aria-label="Display settings">
@@ -2176,8 +2177,26 @@ class FraimicPanel extends HTMLElement {
     this._previewObserver?.disconnect();
     const viewport = this.shadowRoot.querySelector("[data-artwork-viewport]");
     if (viewport) {
-      this._previewObserver = new ResizeObserver(() => this._sizeArtworkPreview());
+      if (detail.dimensions_known === false) {
+        // The catalog's 4:3 placeholder is only for layout. Keep edits and saved crops.
+        const image = viewport.querySelector(".crop-stage img");
+        const measure = () => {
+          if (this._detail !== detail || !image.isConnected || this._cropDragging) return;
+          if (!image.naturalWidth || !image.naturalHeight) return;
+          Object.assign(detail, { width: image.naturalWidth, height: image.naturalHeight, dimensions_known: true });
+          options.crop ||= this._defaultCrop(detail, this._frame);
+          this._renderDetailModal();
+        };
+        if (image.complete && image.naturalWidth) queueMicrotask(measure);
+        else image.addEventListener("load", measure, { once: true });
+      }
+      this._previewObserver = new ResizeObserver(() => {
+        if (this._cropDragging) return;
+        this._sizeArtworkPreview();
+        this._paintDetailPreview();
+      });
       this._previewObserver.observe(viewport);
+      this._previewObserver.observe(viewport.querySelector("[data-crop-window]"));
       this._sizeArtworkPreview();
       this._queueDetailPreview();
     }
@@ -2313,7 +2332,7 @@ class FraimicPanel extends HTMLElement {
       stage.style.width = "100%";
     } else {
       const frameWidth = [90, 270].includes(this._frame.rotation) ? this._frame.height : this._frame.width;
-      const crop = this._rotateCrop(this._detailOptions.crop, this._detail.saved_rotation);
+      const crop = this._rotateCrop(this._editorCrop, this._detail.saved_rotation);
       const fraction = this._detailOptions.fit === "cover" ? crop[2] - crop[0] : 1;
       const scale = this._previewScale === "pixels" ? 1 / (window.devicePixelRatio || 1) : (this._previewRuler * 25.4 / 50) / this._panelPpi;
       const width = frameWidth * scale / fraction;
@@ -2353,12 +2372,21 @@ class FraimicPanel extends HTMLElement {
     badge.hidden = !this._previewEnabled || Boolean(bitmap);
     badge.textContent = error ? "Preview failed. Retry below Dithering." : message;
     if (!bitmap) return;
-    canvas.style.imageRendering = this._previewScale === "pixels" ? "pixelated" : "auto";
-    if (canvas.dataset.previewKey === state.wanted) return;
-    // Keep the canvas at panel resolution even at physical-size zoom.
-    canvas.width = bitmap.width;
-    canvas.height = bitmap.height;
-    canvas.getContext("2d").drawImage(bitmap, 0, 0);
+    // CSS minification can skip whole rows of dither dots. Resample from the
+    // native bitmap at device resolution and retain every dot for 1:1 zoom.
+    const pixels = this._previewScale === "pixels";
+    canvas.style.imageRendering = pixels ? "pixelated" : "auto";
+    const bounds = canvas.getBoundingClientRect();
+    const dpr = window.devicePixelRatio || 1;
+    const width = pixels ? bitmap.width : Math.min(bitmap.width, Math.round(bounds.width * dpr));
+    const height = pixels ? bitmap.height : Math.min(bitmap.height, Math.round(bounds.height * dpr));
+    if (!width || !height) return;
+    if (canvas.dataset.previewKey === state.wanted && canvas.width === width && canvas.height === height) return;
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext("2d");
+    ctx.imageSmoothingQuality = "high";
+    ctx.drawImage(bitmap, 0, 0, width, height);
     canvas.dataset.previewKey = state.wanted;
   }
 
@@ -2435,6 +2463,11 @@ class FraimicPanel extends HTMLElement {
 
   _cropStyle(crop) { return `left:${crop[0] * 100}%;top:${crop[1] * 100}%;width:${(crop[2] - crop[0]) * 100}%;height:${(crop[3] - crop[1]) * 100}%`; }
 
+  get _editorCrop() {
+    // Keep provisional geometry out of actions and previews while the image loads.
+    return this._detailOptions.crop || this._defaultCrop(this._detail, this._frame);
+  }
+
   get _detailSourceRatio() {
     const ratio = (this._detail.width || 4) / (this._detail.height || 3);
     return [90, 270].includes(this._detail.saved_rotation) ? 1 / ratio : ratio;
@@ -2458,8 +2491,9 @@ class FraimicPanel extends HTMLElement {
   }
 
   _adjustCrop(command) {
+    if (this._detail.dimensions_known === false) return;
     if (command === "reset") return this._setDetailCrop(this._defaultCrop(this._detail, this._frame));
-    const [x0,y0,x1,y1] = this._detailOptions.crop;
+    const [x0,y0,x1,y1] = this._editorCrop;
     if (command === "centre") return this._setDetailCrop([(1 - (x1 - x0)) / 2, (1 - (y1 - y0)) / 2, (1 + (x1 - x0)) / 2, (1 + (y1 - y0)) / 2]);
     const currentWidth = x1 - x0, currentHeight = y1 - y0;
     const scale = command === "in" ? .88 : Math.min(1.12, 1 / currentWidth, 1 / currentHeight);
@@ -2468,10 +2502,11 @@ class FraimicPanel extends HTMLElement {
   }
 
   _dragCrop(event, resize) {
+    if (this._detail.dimensions_known === false) return;
     const target = event.currentTarget;
     const stage = target.closest(".crop-stage");
     const windowNode = stage.querySelector("[data-crop-window]");
-    const original = this._rotateCrop(this._detailOptions.crop, this._detail.saved_rotation);
+    const original = this._rotateCrop(this._editorCrop, this._detail.saved_rotation);
     this._cropDragging = true;
     this._paintDetailPreview();
     const startX = event.clientX, startY = event.clientY;
