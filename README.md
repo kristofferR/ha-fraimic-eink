@@ -431,6 +431,15 @@ eviction; **off** disables the persistent cache. The integration prepares the
 next three fixed playlist pictures by default (configurable from 0 to 12).
 Dynamic dashboards and camera snapshots render at display time.
 
+### Backing up your library
+
+Keep `<config>/fraimic_library/manifest.json` and the entire
+`<config>/fraimic_library/originals/` directory together. The manifest stores
+image IDs, albums, crops, and creation details. The library rebuilds missing
+thumbnails and frame renders from these files. To keep playlists, scenes, and
+integration settings too, use a full Home Assistant backup. If the manifest
+temporarily cannot be read, setup retries without replacing the library.
+
 ## Automations and entities
 
 Open **Developer Tools → Actions** to use the frame picker and available fields.

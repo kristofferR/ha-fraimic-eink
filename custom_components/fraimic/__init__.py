@@ -99,7 +99,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: FraimicConfigEntry) -> b
         artwork_cache.schedule_cleanup(entry)
         if DATA_LIBRARY not in domain_data:
             library = FraimicLibrary(hass)
-            await library.async_setup()
+            try:
+                await library.async_setup()
+            except OSError as err:
+                raise ConfigEntryNotReady(f"Cannot open the Fraimic library: {err}") from err
             domain_data[DATA_LIBRARY] = library
         library = domain_data[DATA_LIBRARY]
         if DATA_SCENES not in domain_data:
