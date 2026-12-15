@@ -1,6 +1,6 @@
 # Fraimic E-Ink Canvas for Home Assistant
 
-[![HACS](https://img.shields.io/badge/HACS-Custom-41BDF5.svg)](https://github.com/hacs/integration)
+[![HACS Default](https://img.shields.io/badge/HACS-Default-41BDF5.svg)](https://github.com/hacs/default)
 
 Browse artwork, build playlists, and manage your Fraimic colour e-ink frames from
 Home Assistant. The integration converts ordinary images for the six-colour
@@ -44,9 +44,13 @@ Set the mount rotation in the frame's options for portrait or landscape use.
 
 ### HACS
 
-1. In HACS, open **⋮ → Custom repositories**.
-2. Add `https://github.com/kristofferR/ha-fraimic-eink` as an **Integration**.
-3. Install **Fraimic E-Ink Canvas** and restart Home Assistant.
+1. Open **HACS** in the Home Assistant sidebar and search for **Fraimic**.
+2. Open **Fraimic E-Ink Canvas** and select **Download**.
+3. Restart Home Assistant.
+
+Fraimic is in the [default HACS catalog](https://github.com/hacs/default/pull/9296).
+Home Assistant 2026.3 and newer can show the [bundled integration icon](https://developers.home-assistant.io/blog/2026/02/24/brands-proxy-api/).
+Earlier supported versions may show a placeholder.
 
 For a manual installation, copy `custom_components/fraimic/` into your Home
 Assistant `config/custom_components/` directory and restart.
