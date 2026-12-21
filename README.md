@@ -441,15 +441,22 @@ thumbnails and frame renders from these files. To keep playlists, scenes, and
 integration settings too, use a full Home Assistant backup. If the manifest
 temporarily cannot be read, setup retries without replacing the library.
 
-**Rolling back to 3.3.2 or earlier** requires care if you use Mia,
-Rijksmuseum or Featured landscapes. Older versions can fail to load a
-frame if its queue or last displayed picture references one of these sources.
-Saving any playlist can also remove unsupported slides from other playlists.
+**Rolling back to 3.3.2 or earlier** can affect frames even if you never
+picked a new collection yourself. Automatic rotation can add Mia, Rijksmuseum
+or Featured landscapes to a queue. Older versions can fail to load a frame
+if its queue or last displayed picture references one of these sources.
 
-Use your pre-upgrade backup for a rollback. If you already downgraded and
-see missing slides, reinstall the newer integration before editing playlists.
-If an older version already saved the shortened playlists, you'll need a
-backup containing the missing slides or you'll have to add them again.
+1. Before downgrading, take a **separate, current full backup** to preserve
+   slides and edits made since the upgrade.
+2. Restore the **pre-upgrade backup** before starting the older integration.
+   It contains the compatible state, without those later edits.
+
+If you already downgraded, reinstall the newer integration before editing
+playlists or setting up another frame. Version 3.3.2 skips unsupported
+slides when reading playlists. Saving any playlist, or adding or enabling a
+frame that still needs its first migration, can rewrite the entire collection
+without those slides. After a rewrite, use the newer version with a backup
+that includes the slides or add them again manually.
 
 ## Automations and entities
 
