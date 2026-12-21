@@ -146,7 +146,9 @@ class VoiceJobs:
                 return  # The poll finished after unload.
             for report in reports:
                 job = self.jobs.get(report.get("job_id", ""))
-                if not job or job["state"] not in {"ready", "forwarded"}:
+                # The companion can finish while HA's journal is still at an
+                # earlier step. Never attach history to a replay tombstone.
+                if not job or job["state"] == "expired":
                     continue
                 served = report.get("served_at")
                 if served is None and report.get("state") not in TERMINAL_TRANSFERS:
@@ -201,6 +203,9 @@ class VoiceJobs:
                     await self._save()
                 if job["state"] == "expired":
                     raise HomeAssistantError("Voice job expired")
+                if job["state"] == "accepted" and "transfer" in job:
+                    # The companion ended the job after the last durable HA write.
+                    raise HomeAssistantError("Voice job is no longer active")
                 if job["state"] == "accepted" and self._voice().mode == "fraimic":
                     controller = self.entry.runtime_data.temporary_overlays
                     if controller is not None:

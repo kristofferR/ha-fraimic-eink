@@ -391,9 +391,11 @@ class BackendStatusView(HomeAssistantView):
                     status = "working"
                 else:
                     status = "unavailable" if state in TERMINAL_TRANSFERS else "unknown"
+            elif companion.get("state") in TERMINAL_TRANSFERS:
+                # A terminal companion report outlives an interrupted HA step.
+                status = "uncertain"
             elif job["state"] == "forwarded":
-                # The companion's record says whether Fraimic's picture got through.
-                status = "uncertain" if job.get("transfer") else "forwarded"
+                status = "forwarded"
             else:
                 status = "working"
             requests.append({

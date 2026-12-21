@@ -699,6 +699,43 @@ async def test_fraimic_voice_mode_keeps_job_retryable_if_overlay_invalidation_fa
         assert invalidate.await_count == 2
 
 
+async def test_failed_forward_write_keeps_terminal_report_after_reload(
+    hass: HomeAssistant, backend_entry: Any, hass_client_no_auth: Any, hass_client: Any,
+) -> None:
+    entry, request = backend_entry
+    backend = entry.runtime_data.backend
+    ident = "b" * 32
+    bridge = await hass_client_no_auth()
+    headers = {"Authorization": f"Bearer {entry.options[CONF_BACKEND_TOKEN]}",
+               "X-Fraimic-Job": ident, "X-Fraimic-Orientation": "portrait"}
+    store = backend.voice.store
+    write = store._async_write_data
+
+    async def fail_after_acceptance(data: dict) -> None:
+        if data["data"][ident]["state"] != "accepted":
+            raise WriteError("disk full")
+        await write(data)
+
+    with (
+        patch.object(VoiceJobs, "_voice", return_value=VoiceSettings(mode="fraimic")),
+        patch.object(store, "_async_write_data", fail_after_acceptance),
+        patch("custom_components.fraimic.async_register_panel"),
+        patch("custom_components.fraimic._async_warm_catalogs"),
+        patch("custom_components.fraimic.async_start_sweep", return_value=lambda: None),
+    ):
+        url = "/api/fraimic/backend/voice"
+        response = await bridge.post(url, headers=headers, data=audio_fixture())
+        assert response.status == 503
+        assert (await store.async_load())[ident]["state"] == "accepted"
+        request.return_value = {"jobs": [{"job_id": ident, "state": "uncertain"}]}
+        await backend.async_status()
+        request.return_value = {"jobs": []}
+        assert await hass.config_entries.async_reload(entry.entry_id)
+        status = await (await hass_client()).get(f"/api/fraimic/backend/status/{entry.entry_id}")
+        assert (await status.json())["requests"][0]["status"] == "uncertain"
+        assert (await bridge.post(url, headers=headers, data=audio_fixture())).status == 503
+
+
 async def test_fraimic_voice_mode_forwards_once_and_never_repeats(
     backend_entry: Any, hass_client_no_auth: Any, hass_client: Any,
 ) -> None:

@@ -261,6 +261,8 @@ must preserve this directory.
   job failed and release its panel bytes. Voice history saves observed
   outcomes across reloads and after a request leaves the companion's
   eight-job snapshot. A recording awaiting same-ID recovery shows Working.
+  If the companion ends a request while HA still has an earlier processing
+  step on disk, HA keeps the terminal report and won't forward the recording again.
   A cached ticket past its deadline shows Unavailable even while offline.
   If no outcome or current report is available, it shows Unknown.
 - HA frozen voice results retain for 24 hours, with replay tombstones for eight
