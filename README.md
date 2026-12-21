@@ -57,10 +57,11 @@ Assistant `config/custom_components/` directory and restart.
 
 ### Updating
 
-Back up Home Assistant, update the integration in HACS, restart Home Assistant,
-and reload the browser or companion-app page to load the new panel. Upgrading
-from 2.0 preserves your library, playlists, and delivery settings. Hybrid is
-optional; select it in the frame's integration options.
+Take a [full Home Assistant backup](#backing-up-your-library) and keep it
+for rollback. Update the integration in HACS, restart Home Assistant and
+reload the browser or companion-app page to load the new panel. Upgrading
+from 2.0 preserves your library, playlists, and delivery settings. You can
+enable Hybrid in the frame's integration options.
 
 **Upgrading from 1.x:** existing frame slides migrate into named playlists.
 
@@ -439,6 +440,16 @@ image IDs, albums, crops, and creation details. The library rebuilds missing
 thumbnails and frame renders from these files. To keep playlists, scenes, and
 integration settings too, use a full Home Assistant backup. If the manifest
 temporarily cannot be read, setup retries without replacing the library.
+
+**Rolling back to 3.3.2 or earlier** requires care if you use Mia,
+Rijksmuseum or Featured landscapes. Older versions can fail to load a
+frame if its queue or last displayed picture references one of these sources.
+Saving any playlist can also remove unsupported slides from other playlists.
+
+Use your pre-upgrade backup for a rollback. If you already downgraded and
+see missing slides, reinstall the newer integration before editing playlists.
+If an older version already saved the shortened playlists, you'll need a
+backup containing the missing slides or you'll have to add them again.
 
 ## Automations and entities
 
