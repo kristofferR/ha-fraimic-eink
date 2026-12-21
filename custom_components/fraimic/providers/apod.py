@@ -44,6 +44,9 @@ def parse_apod_items(
         thumb_url = image_url
         if image_url.startswith(ASSET_ROOT):
             path = image_url.removeprefix(ASSET_ROOT).partition("?")[0]
+            # Some archive dates share NASA's generic news icon as their hdurl.
+            if path.endswith("/cosmic-origins/images/misc/news-thumbnail.png"):
+                continue
             thumb_url = f"{THUMB_ROOT}{path}?w=480&h=480&fit=clip"
         title = plain_text(item.get("title") or "Astronomy Picture of the Day")
         credit = plain_text(item.get("copyright") or item.get("credit") or "")

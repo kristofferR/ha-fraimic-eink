@@ -120,6 +120,10 @@ def test_apod_separates_images_from_articles_and_decodes_credits() -> None:
         {**item, "media_type": "video"},
         {**item, "media_type": "iframe"},
         {**item, "hdurl": None},
+        {**item, "hdurl": (
+            "https://assets.science.nasa.gov/content/dam/science/astro/programs/"
+            "cosmic-origins/images/misc/news-thumbnail.png"
+        )},
     ])
     assert len(candidates) == 1
     candidate = candidates[0]
