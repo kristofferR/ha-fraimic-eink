@@ -164,6 +164,21 @@ async def async_setup_entry(hass: HomeAssistant, entry: FraimicConfigEntry) -> b
         await backend.async_setup()
         entry.runtime_data.backend = backend
         client.backend_managed = True
+    try:
+        await _async_start_frame(hass, entry, power, playlists)
+    except BaseException:
+        # A setup retry skips async_unload_entry. Finish writes before it starts.
+        await _async_shutdown_voice(entry)
+        raise
+    return True
+
+
+async def _async_start_frame(
+    hass: HomeAssistant, entry: FraimicConfigEntry, power: FraimicPowerManager,
+    playlists: PlaylistManager,
+) -> None:
+    """Start delivery and playback once the frame's stores are open."""
+    coordinator = entry.runtime_data.coordinator
     if entry.options.get(CONF_DELIVERY_MODE) != DELIVERY_HYBRID:
         # Before the scheduler copies the album's deadline into its hold.
         if not await async_retire_awake_window(hass, entry, entry.runtime_data.cloud):
@@ -245,20 +260,24 @@ async def async_setup_entry(hass: HomeAssistant, entry: FraimicConfigEntry) -> b
     # One LAN sweep per Home Assistant instance, alive while any frame is
     # loaded. Zero entries means the integration is not set up at all, so a
     # first frame still comes from zeroconf/DHCP or manual setup.
+    domain_data = hass.data[DOMAIN]
     if DATA_DISCOVERY_SWEEP not in domain_data:
         domain_data[DATA_DISCOVERY_SWEEP] = async_start_sweep(hass)
-    # The scheduler pre-renders only upcoming playlist pictures. A full library
-    # sweep here used to compete with dashboard requests after every reload.
-    return True
+
+
+async def _async_shutdown_voice(entry: FraimicConfigEntry) -> None:
+    # HA bounds the wait for on-unload callbacks. A slow journal write
+    # must finish before the replacement entry loads the same file.
+    backend = entry.runtime_data.backend
+    if backend is not None and backend.voice is not None:
+        await backend.voice.async_shutdown()
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: FraimicConfigEntry) -> bool:
     """Unload a config entry."""
     unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
-    if unload_ok and (backend := entry.runtime_data.backend) is not None and backend.voice is not None:
-        # HA bounds the wait for on-unload callbacks. A slow journal write
-        # must finish before the replacement entry loads the same file.
-        await backend.voice.async_shutdown()
+    if unload_ok:
+        await _async_shutdown_voice(entry)
     if unload_ok and not loaded_fraimic_entries(hass):
         # Last frame gone: stop the library's background worker. The HTTP views
         # stay registered (aiohttp routes can't be removed) and answer 503.

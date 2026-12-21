@@ -91,9 +91,11 @@ class VoiceJobs:
         # Processing records stay uncertain. Only an already-saved library
         # creation/frozen result can complete them without invoking providers.
         await self._cleanup()
-        pending = self.hass.data[DOMAIN].get(DATA_PENDING_TRANSFERS, {}).pop(self.entry.entry_id, None)
-        if pending:
-            await self.async_remember_transfers(pending)
+        pending = self.hass.data[DOMAIN].get(DATA_PENDING_TRANSFERS, {})
+        if self.entry.entry_id in pending:
+            # Keep the handoff available if setup is cancelled during replay.
+            await self.async_remember_transfers(pending[self.entry.entry_id])
+            del pending[self.entry.entry_id]
 
     def _manager(self) -> AiArtManager:
         manager = get_ai_manager(self.hass)

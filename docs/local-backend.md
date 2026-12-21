@@ -270,7 +270,8 @@ must preserve this directory.
   to check the write. Failed cleanup or transfer-history changes remain
   pending for the next poll or cleanup. Reload waits for pending writes.
   If storage still fails during reload, HA passes unsaved transfer outcomes
-  to the new entry in memory. A full HA restart before storage recovers
+  to the new entry in memory, including across setup retries when the
+  companion is offline. A full HA restart before storage recovers
   can lose those unsaved observations.
   Library originals/provenance are permanent until deleted through normal library
   actions. Transcripts are private library metadata, never application log text.

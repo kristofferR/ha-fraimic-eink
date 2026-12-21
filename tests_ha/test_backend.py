@@ -11,8 +11,10 @@ from typing import Any
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 from homeassistant.util.file import WriteError
 from PIL import Image
@@ -528,8 +530,9 @@ async def test_status_view_lists_voice_requests_without_tombstones(
     assert jobs.jobs["c" * 32]["transcript"] == "A quiet forest"
 
 
+@pytest.mark.parametrize("retry_setup", [False, True])
 async def test_voice_outcome_survives_write_errors_during_reload(
-    hass: HomeAssistant, backend_entry: Any,
+    hass: HomeAssistant, backend_entry: Any, retry_setup: bool,
 ) -> None:
     entry, request = backend_entry
     backend = entry.runtime_data.backend
@@ -538,15 +541,35 @@ async def test_voice_outcome_survives_write_errors_during_reload(
         "state": "ready", "created": now, "hash": "digest", "orientation": "portrait",
     }
     await backend.voice._save()
+    write = Store._async_write_data
+
+    async def fail_voice_writes(store: Store, data: dict) -> None:
+        if store.key == backend.voice.store.key:
+            raise WriteError("disk full")
+        await write(store, data)
+
     with (
-        patch.object(backend.voice.store, "_async_write_data", side_effect=WriteError("disk full")),
         patch("custom_components.fraimic.async_register_panel"),
         patch("custom_components.fraimic._async_warm_catalogs"),
         patch("custom_components.fraimic.async_start_sweep", return_value=lambda: None),
     ):
-        request.return_value = {"jobs": [{"job_id": ident, "state": "served", "served_at": now}]}
-        await backend.async_status()
-        request.return_value = {"jobs": []}
+        with patch.object(Store, "_async_write_data", fail_voice_writes):
+            request.return_value = {"jobs": [{"job_id": ident, "state": "served", "served_at": now}]}
+            await backend.async_status()
+            request.return_value = {"jobs": []}
+            if retry_setup:
+                # A queued delivery can fail after the replacement opens the journal.
+                await entry.runtime_data.send_queue._async_queue(
+                    b"\x11" * 960_000, None, "none", "Picture", "manual", "manual",
+                )
+                request.side_effect = BackendUnavailable("offline")
+                assert not await hass.config_entries.async_reload(entry.entry_id)
+                assert entry.state is ConfigEntryState.SETUP_RETRY
+                assert entry.runtime_data.backend.voice.closed
+                request.side_effect = None
+            else:
+                assert await hass.config_entries.async_reload(entry.entry_id)
+                assert entry.runtime_data.backend.job_status(ident)["served_at"] == now
         assert await hass.config_entries.async_reload(entry.entry_id)
         await hass.async_block_till_done()
     replacement = entry.runtime_data.backend
