@@ -38,6 +38,10 @@ wallhaven = load("providers.wallhaven")
 providers_pkg = load("providers")
 
 FIXTURES = Path(__file__).parent / "fixtures" / "providers"
+APOD_PLACEHOLDER = (
+    "https://assets.science.nasa.gov/content/dam/science/astro/programs/"
+    "cosmic-origins/images/misc/news-thumbnail.png"
+)
 
 
 def _fixture(name: str) -> dict:
@@ -120,10 +124,7 @@ def test_apod_separates_images_from_articles_and_decodes_credits() -> None:
         {**item, "media_type": "video"},
         {**item, "media_type": "iframe"},
         {**item, "hdurl": None},
-        {**item, "hdurl": (
-            "https://assets.science.nasa.gov/content/dam/science/astro/programs/"
-            "cosmic-origins/images/misc/news-thumbnail.png"
-        )},
+        {**item, "hdurl": APOD_PLACEHOLDER},
     ])
     assert len(candidates) == 1
     candidate = candidates[0]
@@ -1208,6 +1209,25 @@ def test_apod_pages_through_a_random_archive_date_without_a_key() -> None:
     ]
     assert "legacy-key" not in str(session.calls)
     assert cache.throttles == [(provider.key, provider.min_interval)] * 2
+
+
+@pytest.mark.parametrize("recovers", [True, False])
+def test_apod_retries_an_empty_archive_window_once(recovers: bool) -> None:
+    session = FakeSession()
+    item = _fixture("apod.json")
+    missing = {**item, "date": "1995-07-10", "hdurl": APOD_PLACEHOLDER}
+    session.add(apod.APOD_URL, FakeResponse(payload=[missing]))
+    if recovers:
+        session.add(apod.APOD_URL, FakeResponse(payload=[item]))
+    pick = apod.ApodProvider().async_candidates(session, SpyCache(), REQUEST, 1)
+    if recovers:
+        assert [c.item_id for c in _run(pick)] == [item["date"]]
+    else:
+        with pytest.raises(base.ArtFetchError, match="no usable images"):
+            _run(pick)
+    first, second = (call["params"] for call in session.calls)
+    assert first["page"] == second["page"] == 1
+    assert first["date_to"] != second["date_to"]
 
 
 def test_apod_resolves_only_the_date_requested() -> None:

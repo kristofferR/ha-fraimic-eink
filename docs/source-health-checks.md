@@ -26,8 +26,9 @@ Configure these repository Actions secrets for sources that use API keys:
 | `SMITHSONIAN_API_KEY` | Smithsonian | Uses the provider's public `DEMO_KEY` |
 
 NASA APOD uses the [APOD Basic archive](https://api.nasa.gov/assets/files/apod/APOD-APIs-and-RSS-info.pdf#page=2)
-without a key. The check picks a random archive date, skips videos and downloads
-the image from `hdurl`. The `url` field points to the article.
+without a key. The check picks a random archive date and skips videos and
+generic news icons. If the first page contains no usable images, it tries
+one different date. Images come from `hdurl`. The `url` field points to the article.
 
 SMK serves most images through IIIF. Some public-domain paintings have
 a full-size JPEG on the catalog host instead. When available, a suitable

@@ -76,28 +76,30 @@ class ApodProvider(ArtProvider):
         self, session: Any, cache: Any, request: FetchRequest, count: int
     ) -> list[ArtCandidate]:
         today = datetime.now(UTC).date()
-        offset = random.randint(PAGE_SIZE - 1, (today - FIRST_APOD).days)
-        end = (FIRST_APOD + timedelta(days=offset)).strftime("%y%m%d")
-        candidates = []
-        for page in range(1, MAX_PAGES + 1):
-            payload = await async_fetch_json(
-                session,
-                cache,
-                key=self.key,
-                min_interval=self.min_interval,
-                url=APOD_URL,
-                error_label="NASA APOD",
-                params={"date_to": end, "per_page": PAGE_SIZE, "page": page},
-                headers=api_headers(),
-                timeout=API_TIMEOUT,
-            )
-            candidates.extend(parse_apod_items(payload))
-            if len(candidates) >= count or len(payload) < PAGE_SIZE:
-                break
-        if not candidates:
-            raise ArtFetchError("NASA APOD returned no usable images")
-        random.shuffle(candidates)
-        return candidates[:count]
+        offsets = range(PAGE_SIZE - 1, (today - FIRST_APOD).days + 1)
+        # A whole page can consist of placeholders. Try one other end date.
+        for offset in random.sample(offsets, 2):
+            end = (FIRST_APOD + timedelta(days=offset)).strftime("%y%m%d")
+            candidates = []
+            for page in range(1, MAX_PAGES + 1):
+                payload = await async_fetch_json(
+                    session,
+                    cache,
+                    key=self.key,
+                    min_interval=self.min_interval,
+                    url=APOD_URL,
+                    error_label="NASA APOD",
+                    params={"date_to": end, "per_page": PAGE_SIZE, "page": page},
+                    headers=api_headers(),
+                    timeout=API_TIMEOUT,
+                )
+                candidates.extend(parse_apod_items(payload))
+                if not candidates or len(candidates) >= count or len(payload) < PAGE_SIZE:
+                    break
+            if candidates:
+                random.shuffle(candidates)
+                return candidates[:count]
+        raise ArtFetchError("NASA APOD returned no usable images")
 
     async def async_by_id(
         self, session: Any, cache: Any, item_id: str, request: FetchRequest
