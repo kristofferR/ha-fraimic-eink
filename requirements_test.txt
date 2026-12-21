@@ -1,6 +1,8 @@
 # Home Assistant-backed checks: mypy and the tests_ha/ suite (Python 3.14).
 # The harness pins homeassistant itself; bump it to move the HA version.
 pytest-homeassistant-custom-component==0.13.367
+# This harness patches habluetooth.util.recover_adapter, removed in 10.
+habluetooth<10
 mypy==2.3.1
 # Integration requirements from manifest.json.
 numpy
