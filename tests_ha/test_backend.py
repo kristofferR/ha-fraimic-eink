@@ -35,6 +35,7 @@ from custom_components.fraimic.local_backend import (
     CONF_BACKEND_TOKEN, CONF_BACKEND_URL, CONF_VOICE_MODE, LocalBackend, async_bridge_request,
 )
 from custom_components.fraimic.services import async_render_and_upload
+from custom_components.fraimic.temporary_overlays import TemporaryOverlays
 
 from .conftest import setup_entry
 
@@ -209,7 +210,7 @@ async def test_overlay_refresh_needs_explicit_transfer_evidence_without_a_poll(
     if error == "other":
         with pytest.raises(BackendUnavailable):
             await overlays.async_show(note, 1800)
-        assert overlays.base is not None and overlays.active
+        assert overlays.base is not None and overlays.active and overlays.dirty
         return
     result = await overlays.async_show(note, 1800)
     headers = aioclient_mock.mock_calls[-1][3]
@@ -218,6 +219,64 @@ async def test_overlay_refresh_needs_explicit_transfer_evidence_without_a_poll(
     assert not result["backend_queued"] and result["skip_reason"] == "overlay_superseded"
     assert backend.preview is preview and overlays.base is None
     assert not overlays.holds_playback and not (await overlays._store.async_load())["base"]
+
+
+async def test_invalidation_while_refresh_waits_releases_playback(
+    hass: HomeAssistant, backend_entry: Any,
+) -> None:
+    entry, _ = backend_entry
+    assert (await async_render_and_upload(hass, entry, image_fixture()))["backend_queued"]
+    overlays = entry.runtime_data.temporary_overlays
+    async with entry.runtime_data.upload_lock:
+        refresh = asyncio.create_task(overlays.async_refresh())
+        await asyncio.sleep(0)
+        assert overlays._refreshing and not refresh.done()
+        await overlays.async_invalidate(upload_lock_held=True)
+    with pytest.raises(HomeAssistantError, match="clean artwork"):
+        await refresh
+    assert not overlays.dirty and not overlays.holds_playback
+
+
+@pytest.mark.parametrize("history", ["missed_preview", "legacy_pending", "legacy_rejected"])
+async def test_overlay_identity_survives_interrupted_delivery(
+    hass: HomeAssistant, backend_entry: Any, history: str,
+) -> None:
+    entry, request = backend_entry
+    runtime = entry.runtime_data
+    backend = runtime.backend
+    backend.set_preview("a" * 32, None, title="Previous artwork")
+    # Stop before the scheduler or the delayed preview write can save the new ID.
+    with patch.object(backend, "async_resume_delivery"), patch.object(backend.store, "async_delay_save"):
+        assert (await async_render_and_upload(hass, entry, image_fixture()))["backend_queued"]
+    current, digest = backend.pending["id"], backend.pending["hash"]
+    store = runtime.temporary_overlays._store
+    saved = await store.async_load()
+    assert (saved["submitted_job"], saved["submitted_hash"]) == (current, digest)
+    if history == "legacy_rejected":
+        await backend.async_resume_delivery()
+        with patch.object(backend, "request", side_effect=BackendUnavailable), pytest.raises(BackendUnavailable):
+            await backend.async_deliver(b"\x22" * 960_000)
+        assert backend.pending["id"] != current
+    if history.startswith("legacy"):
+        del saved["submitted_job"]
+        await store.async_save(saved)
+
+    runtime.backend = restored = LocalBackend(hass, entry)
+    await restored.async_setup()
+    assert restored.preview is not None
+    assert restored.preview["job"] == (current if history == "legacy_rejected" else "a" * 32)
+    runtime.temporary_overlays = overlays = TemporaryOverlays(hass, entry)
+    await overlays.async_setup()
+    await restored.async_status()
+    request.assert_awaited_with("GET", "/bridge/state", job_id=current)
+    if history.startswith("legacy"):
+        request.return_value = {"jobs": [], "superseded_art": {"job_id": current, "content_hash": digest}}
+        await restored.async_status()
+        assert overlays.base is None and not overlays.holds_playback
+    else:
+        assert (await overlays.async_refresh())["backend_queued"]
+        delivery = next(call for call in reversed(request.await_args_list) if call.args[0] == "POST")
+        assert delivery.kwargs["overlay_base"] == (current, digest)
 
 
 @pytest.mark.parametrize("handoff", [

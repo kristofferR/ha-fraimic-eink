@@ -23,7 +23,7 @@ from .model import (
     ART_TTL, ASSET_TTL, JOB_TTL, MAX_AUDIO, MAX_JOBS, MAX_JSON, MAX_PANEL, MAX_PANEL_ATTEMPTS,
     MAX_STORAGE, TERMINAL, Device, Job, origin, validate_panel, validate_wav,
 )
-from .store import JournalWriter, Store
+from .store import JournalWriter, Store, Transfer
 
 VoiceProcessor = Callable[[Device, Job], Awaitable[bytes]]
 # Fraimic's own API, used only when HA's voice mode hands a recording to
@@ -102,6 +102,7 @@ class Backend:
         self.store = Store(database)
         self.clock = clock
         self.jobs: dict[str, Job] = {}
+        self._archived: dict[tuple[str, str], Transfer] = {}
         self._pending_saves: set[str] = set()
         self._transfers: set[asyncio.Future[None]] = set()
         self.wakes: dict[str, int | None] = {}
@@ -146,6 +147,7 @@ class Backend:
 
     async def setup(self) -> None:
         self.jobs, self.wakes, self.telemetry = await asyncio.to_thread(self.store.load)
+        self._archived = await asyncio.to_thread(self.store.last_transfers)
         for device in self.devices.values():
             binding = hashlib.sha256(f"{device.device_key}\0{device.user_id}\0{device.display_type}".encode()).hexdigest()
             await asyncio.to_thread(self.store.enroll, device.id, binding)
@@ -207,7 +209,16 @@ class Backend:
                 for job in pending:
                     await self._save_outcome(job)
                 for ident in stale:
-                    await self.writer.write(partial(self.store.delete, ident))
+                    job = self.jobs[ident]
+                    key = job.device, job.kind
+                    previous = self._archived.get(key)
+                    transfer = None
+                    if job.served_at is not None and (previous is None or job.served_at > previous.served_at):
+                        transfer = Transfer(job.served_at, job.id if job.kind == "art" else None,
+                                            job.content_hash if job.kind == "art" else None)
+                    await self.writer.write(partial(self.store.delete, job, transfer))
+                    if transfer is not None:
+                        self._archived[key] = transfer
                     del self.jobs[ident]
                     self._pending_saves.discard(ident)
         except (OSError, sqlite3.Error) as error:
@@ -607,6 +618,28 @@ class Backend:
             job.busy_until = now + self.devices[job.device].settle
             await self._save_outcome(job)
 
+    def _superseded_hash(self, device: Device, ident: str) -> str | None:
+        """Prove a later voice transfer even if HA was offline through cleanup."""
+        art = self.jobs.get(ident)
+        if art is not None:
+            if art.device != device.id or art.kind != "art" or art.state == "transferring":
+                return None
+            served, digest = art.served_at, art.content_hash
+        else:
+            archived = self._archived.get((device.id, "art"))
+            if archived is None or archived.art_id != ident:
+                return None
+            served, digest = archived.served_at, archived.art_hash
+        if served is None:
+            return None
+        voice = self._archived.get((device.id, "voice"))
+        if (voice is not None and voice.served_at > served) or any(
+            j.device == device.id and j.kind == "voice" and j.served_at is not None
+            and j.served_at > served for j in self.jobs.values()
+        ):
+            return digest
+        return None
+
     async def state(self, request: web.Request) -> web.Response:
         device = self._bridge(request)
         async with self.lock:
@@ -616,13 +649,16 @@ class Backend:
             recent = jobs[-8:]
             # A resumed recording can finish long after both jobs left the
             # snapshot. Include the requested handoff and latest voice transfer.
-            if len(jobs) > 8 and (preview := request.headers.get("X-Fraimic-Job")):
+            preview = request.headers.get("X-Fraimic-Job")
+            if len(jobs) > 8 and preview:
                 voice = max((j for j in jobs if j.kind == "voice" and j.served_at is not None),
                             key=lambda j: j.served_at or 0, default=None)
                 recent = [j for j in jobs[:-8] if j.id == preview or j is voice] + recent
             telemetry = self.telemetry.get(device.id, {})
             body = {"busy": self._busy(device), "next_image_utc": self._next_wake(device),
                     "device": telemetry, "jobs": [j.status() for j in recent]}
+            if preview and (digest := self._superseded_hash(device, preview)):
+                body["superseded_art"] = {"job_id": preview, "content_hash": digest}
             try:
                 return response(body)
             except ValueError:
@@ -657,15 +693,13 @@ class Backend:
             await self._expire()
             # An overlay can race the HA poll that observes a late voice
             # transfer. Check again at acceptance, before replacing any art.
-            base = self.jobs.get(request.headers.get("X-Fraimic-Overlay-Job", ""))
-            if base is not None:
-                if (base.device != device.id or base.kind != "art" or base.state == "transferring"
-                    or base.content_hash != request.headers.get("X-Fraimic-Overlay-Hash")):
+            if base_id := request.headers.get("X-Fraimic-Overlay-Job"):
+                base = self.jobs.get(base_id)
+                base_hash = request.headers.get("X-Fraimic-Overlay-Hash")
+                if base is not None and (base.device != device.id or base.kind != "art"
+                    or base.state == "transferring" or base.content_hash != base_hash):
                     raise web.HTTPConflict(reason="overlay_base_changed")
-                if base.served_at is not None and any(
-                    j.device == device.id and j.kind == "voice" and j.served_at is not None
-                    and j.served_at > base.served_at for j in self.jobs.values()
-                ):
+                if base_hash and self._superseded_hash(device, base_id) == base_hash:
                     raise web.HTTPPreconditionFailed(reason="overlay_superseded")
             existing = self.jobs.get(ident)
             if existing is not None:

@@ -13,7 +13,7 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer, make_mocked_request
 
-from fraimic_backend.model import Device, MAX_AUDIO, MAX_PANEL_ATTEMPTS, validate_wav
+from fraimic_backend.model import Device, Job, MAX_AUDIO, MAX_PANEL_ATTEMPTS, validate_wav
 from fraimic_backend.server import Backend, create_app, create_bridge_app
 
 DEVICE = Device("large", "fixture-device-key", "fixture-user", "bridge-secret-" * 4,
@@ -174,6 +174,38 @@ async def test_overlay_refresh_checks_transfer_order_before_accepting_art(servic
         assert (await client.post("/bridge/delivery", headers=update, data=PANEL)).status == 200
     else:
         assert reply.status == 200
+
+
+@pytest.mark.parametrize("voice_later", [True, False])
+async def test_overlay_transfer_order_survives_cleanup_and_restart(tmp_path, voice_later):
+    path = tmp_path / "state.sqlite3"
+    now = 1_800_000_000
+    backend = Backend([DEVICE], "https://frame.example", path, clock=lambda: now)
+    art, digest = "a" * 32, "c" * 64
+    # HA was offline for two days. Old jobs can be pruned in any order.
+    at = now - 2 * 86400
+    await asyncio.to_thread(backend.store.load)
+    for job in (
+        Job(art, DEVICE.id, "art", "served", at - 300, at + 180, served_at=at, content_hash=digest),
+        Job("v", DEVICE.id, "voice", "served", at - 500, at + 300,
+            served_at=at + (100 if voice_later else -100)),
+        Job("older", DEVICE.id, "art", "served", at - 800, at - 200, served_at=at - 400),
+        Job("other", "second", "voice", "served", at, at + 400, served_at=at + 200),
+    ):
+        await asyncio.to_thread(backend.store.save, job)
+    async with TestClient(TestServer(create_app(backend))) as _:
+        assert not backend.jobs
+    restarted = Backend([DEVICE], "https://frame.example", path, clock=lambda: now)
+    async with TestClient(TestServer(create_app(restarted, include_bridge=True))) as client:
+        headers = {**AUTH, "X-Fraimic-Job": art}
+        state = await (await client.get("/bridge/state", headers=headers)).json()
+        assert state["jobs"] == []
+        expected = {"job_id": art, "content_hash": digest} if voice_later else None
+        assert state.get("superseded_art") == expected
+        update = {**AUTH, "X-Fraimic-Job": "b" * 32,
+                  "X-Fraimic-Overlay-Job": art, "X-Fraimic-Overlay-Hash": digest}
+        reply = await client.post("/bridge/delivery", headers=update, data=PANEL)
+        assert reply.status == (412 if voice_later else 200)
 
 
 @pytest.mark.parametrize("field,value", [("device_key", "wrong"), ("user_id", "wrong"), ("user_id", None)])

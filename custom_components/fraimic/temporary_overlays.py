@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import logging
 import time
@@ -51,7 +52,7 @@ class TemporaryOverlays:
     def __init__(self, hass, entry):
         self.hass, self.entry = hass, entry
         self._store: Store[dict[str, Any]] = Store(
-            hass, 1, f"{DOMAIN}_current_artwork_{entry.entry_id}"
+            hass, 1, f"{DOMAIN}_current_artwork_{entry.entry_id}", atomic_writes=True
         )
         self.base = None
         self.art = None
@@ -71,6 +72,7 @@ class TemporaryOverlays:
         self._next_refresh_at = 0.0
         self.last_signature = ""
         self.submitted_hash = None
+        self.submitted_job = None
         self.submitted_via_cloud = False
         self.dirty = False
         self._refreshing = False
@@ -126,7 +128,20 @@ class TemporaryOverlays:
         self.permanent = saved.get("permanent", self._configured_permanent())
         self.last_signature = saved.get("signature", "")
         self.submitted_hash = saved.get("submitted_hash")
+        self.submitted_job = saved.get("submitted_job")
         self.submitted_via_cloud = saved.get("submitted_via_cloud", False)
+        # Earlier saves kept the ID in a separate store. Prefer its matching
+        # digest. A failed later send can leave a different pending request
+        # alongside the last accepted preview.
+        if "submitted_job" not in saved and self.submitted_hash and not self.submitted_via_cloud:
+            backend = getattr(self.entry.runtime_data, "backend", None)
+            if backend is not None:
+                pending = backend.pending or {}
+                preview = (backend.preview or {}).get("job")
+                if pending.get("hash") == self.submitted_hash:
+                    self.submitted_job = pending.get("id")
+                elif preview != pending.get("id"):
+                    self.submitted_job = preview
         self.dirty = saved.get("dirty", False)
 
     def start(self):
@@ -145,10 +160,10 @@ class TemporaryOverlays:
 
     @property
     def holds_playback(self):
-        return (
+        return self.base is not None and (
             self.active
             or self.dirty
-            or (self.base is not None and self.signature(None, True) != self.last_signature)
+            or self.signature(None, True) != self.last_signature
         )
 
     def _configured_permanent(self):
@@ -209,7 +224,7 @@ class TemporaryOverlays:
 
     async def async_accept(
         self, base, art, title, inherit, signature, content_hash, *,
-        via_cloud=False, source=None,
+        via_cloud=False, source=None, submitted_job=None,
     ):
         title = title or "Artwork"
         active = self.active
@@ -231,6 +246,7 @@ class TemporaryOverlays:
             and self.inherit == inherit
             and self.last_signature == signature
             and self.submitted_hash == content_hash
+            and self.submitted_job == submitted_job
             and self.submitted_via_cloud == via_cloud
             and self.dirty == dirty
             and self.temporary == temporary
@@ -246,6 +262,7 @@ class TemporaryOverlays:
         self.source = source
         self.last_signature = signature
         self.submitted_hash = content_hash
+        self.submitted_job = submitted_job
         self.submitted_via_cloud = via_cloud
         self.dirty = dirty
         self.temporary = temporary
@@ -254,8 +271,14 @@ class TemporaryOverlays:
         if not unchanged:
             await self._async_save()
 
-    async def async_mark_dirty(self):
+    async def async_mark_dirty(self, *, clean_job=None):
         """Persist that the retained artwork needs fresh composition."""
+        if self.base is None:
+            return
+        if clean_job is not None:
+            self.submitted_job = clean_job
+            self.submitted_hash = hashlib.sha256(self.base[0]).hexdigest()
+            self.submitted_via_cloud = False
         self.dirty = True
         self._next_refresh_at = 0
         await self._async_save()
@@ -293,6 +316,7 @@ class TemporaryOverlays:
                 "next_refresh_at": self._next_refresh_at,
                 "signature": self.last_signature,
                 "submitted_hash": self.submitted_hash,
+                "submitted_job": self.submitted_job,
                 "submitted_via_cloud": self.submitted_via_cloud,
                 "dirty": self.dirty,
             }
@@ -393,19 +417,20 @@ class TemporaryOverlays:
         runtime = self.entry.runtime_data
         if apply_settings:
             async with runtime.upload_lock:
-                self.permanent = self._configured_permanent()
-                self.dirty = True
-                await self._async_save()
+                if self.base is not None:
+                    self.permanent = self._configured_permanent()
+                    self.dirty = True
+                    await self._async_save()
+        if self.base is None:
+            raise HomeAssistantError(
+                "The clean artwork is unavailable. Show a picture through Fraimic first."
+            )
         scheduler = runtime.scheduler
         if self._refreshing or (
             scheduler and (scheduler.busy or scheduler.external_upload_active)
         ):
             await self.async_mark_dirty()
             return {"uploaded": False, "deferred": True}
-        if self.base is None:
-            raise HomeAssistantError(
-                "The clean artwork is unavailable. Show a picture through Fraimic first."
-            )
         from .services import async_render_and_upload
 
         self._refreshing = True
@@ -435,8 +460,10 @@ class TemporaryOverlays:
                 self.dirty = True
             return {key: value for key, value in result.items() if key != "preview_png"}
         except HomeAssistantError:
-            self.dirty = True
-            failed = True
+            # A status poll can retire the picture while we wait for the lock.
+            if self.base is not None:
+                self.dirty = True
+                failed = True
             raise
         finally:
             self._retry_at = time.time() + 60
@@ -508,6 +535,7 @@ class TemporaryOverlays:
         ):
             self.base = None
             self.submitted_hash = None
+            self.submitted_job = None
             self.submitted_via_cloud = False
             self.dirty = False
             self.temporary = []

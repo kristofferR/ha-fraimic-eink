@@ -134,17 +134,20 @@ class FraimicSendQueue:
                         return file.read(MAX_BIN_SIZE + 1)
 
                 controller = getattr(self._entry.runtime_data, "temporary_overlays", None)
-                if controller is not None and controller.base is not None and self._pending.get("content_hash") == controller.submitted_hash:
-                    # A restored composition may have expired while asleep.
-                    # Preserve its artwork and let the lifecycle refresh overlays.
-                    packed = controller.base[0]
-                    await controller.async_mark_dirty()
-                else:
-                    packed = await self._hass.async_add_executor_job(read_pending)
-                await backend.async_deliver(packed)
-                # Keep the local payload until the durable pull acceptance.
-                # A failed setup retains it for the next setup retry.
-                await self._async_clear("Queued for local backend delivery", delivered=True)
+                recompose = (controller is not None and controller.base is not None
+                             and self._pending.get("content_hash") == controller.submitted_hash)
+                # An overlay may have expired. Bind refreshes to the clean
+                # picture the companion actually receives.
+                packed = controller.base[0] if recompose else await self._hass.async_add_executor_job(read_pending)
+                accepted = None
+                try:
+                    job_id = await backend.async_deliver(packed)
+                    # A failed setup retains the local payload for the next retry.
+                    await self._async_clear("Queued for local backend delivery", delivered=True)
+                    accepted = job_id
+                finally:
+                    if recompose:
+                        await controller.async_mark_dirty(clean_job=accepted)
             elif cloud is not None:
                 controller = getattr(self._entry.runtime_data, "temporary_overlays", None)
                 if controller is not None and controller.base is not None and self._pending.get("content_hash") == controller.submitted_hash:

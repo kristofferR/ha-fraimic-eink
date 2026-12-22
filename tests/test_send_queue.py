@@ -131,7 +131,7 @@ def test_backend_migration_preserves_one_shot_until_acceptance(send_queue_module
         async def async_add_executor_job(self, target, *args):
             return target(*args)
 
-    backend = types.SimpleNamespace(async_deliver=AsyncMock())
+    backend = types.SimpleNamespace(async_deliver=AsyncMock(return_value="a" * 32))
     if fails:
         backend.async_deliver.side_effect = RuntimeError("backend offline")
     entry = types.SimpleNamespace(
@@ -162,7 +162,7 @@ def test_backend_migration_preserves_one_shot_until_acceptance(send_queue_module
         queue._store.async_save.assert_awaited_once_with({"pending": None})
     backend.async_deliver.assert_awaited_once_with((b"\x12" if composition else b"\x11") * 4)
     if composition:
-        controller.async_mark_dirty.assert_awaited_once()
+        controller.async_mark_dirty.assert_awaited_once_with(clean_job=None if fails else "a" * 32)
 
 
 def test_discard_clears_superseded_pending_send(send_queue_module) -> None:

@@ -12,8 +12,17 @@ from dataclasses import asdict
 from pathlib import Path
 from queue import Full, Queue, ShutDown
 from threading import Thread
+from typing import NamedTuple
 
 from .model import Job
+
+
+class Transfer(NamedTuple):
+    """Only artwork needs an identity after its ticket has been purged."""
+
+    served_at: float
+    art_id: str | None
+    art_hash: str | None
 
 
 class JournalWriter:
@@ -70,12 +79,19 @@ class Store:
             db.execute("CREATE TABLE IF NOT EXISTS devices (id TEXT PRIMARY KEY, wake INTEGER)")
             db.execute("CREATE TABLE IF NOT EXISTS telemetry (id TEXT PRIMARY KEY, data TEXT NOT NULL)")
             db.execute("CREATE TABLE IF NOT EXISTS enrollment (id TEXT PRIMARY KEY, binding TEXT NOT NULL)")
+            db.execute("CREATE TABLE IF NOT EXISTS last_transfers (device TEXT, kind TEXT, "
+                       "served_at REAL NOT NULL, art_id TEXT, art_hash TEXT, PRIMARY KEY (device, kind))")
             jobs = {}
             for ident, meta, audio, asset in db.execute("SELECT id, meta, audio, asset FROM jobs"):
                 jobs[ident] = Job(**json.loads(meta), audio=audio, asset=asset)
             wakes = dict(db.execute("SELECT id, wake FROM devices"))
             telemetry = {ident: json.loads(data) for ident, data in db.execute("SELECT id, data FROM telemetry")}
         return jobs, wakes, telemetry
+
+    def last_transfers(self) -> dict[tuple[str, str], Transfer]:
+        with sqlite3.connect(self.path) as db:
+            return {(device, kind): Transfer(at, ident, digest) for device, kind, at, ident, digest in
+                    db.execute("SELECT device, kind, served_at, art_id, art_hash FROM last_transfers")}
 
     def enroll(self, device: str, binding: str) -> None:
         with sqlite3.connect(self.path) as db:
@@ -100,7 +116,11 @@ class Store:
         with sqlite3.connect(self.path) as db:
             db.execute("INSERT OR REPLACE INTO devices VALUES (?, ?)", (device, timestamp))
 
-    def delete(self, ident: str) -> None:
+    def delete(self, job: Job, transfer: Transfer | None) -> None:
         with sqlite3.connect(self.path) as db:
             db.execute("PRAGMA secure_delete=ON")
-            db.execute("DELETE FROM jobs WHERE id = ?", (ident,))
+            # Removing the last evidence and saving its replacement must be atomic.
+            if transfer is not None:
+                db.execute("INSERT OR REPLACE INTO last_transfers VALUES (?, ?, ?, ?, ?)",
+                           (job.device, job.kind, *transfer))
+            db.execute("DELETE FROM jobs WHERE id = ?", (job.id,))

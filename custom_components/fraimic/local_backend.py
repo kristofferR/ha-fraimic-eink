@@ -180,7 +180,10 @@ class LocalBackend:
                 if deadline is not None and deadline <= time.time() + 30:
                     deadline = int(time.time() + 60)
                 await self.async_schedule(deadline)
-            self.status = await self.request("GET", "/bridge/state", job_id=(self.preview or {}).get("job"))
+            base = self._overlay_base()
+            self.status = await self.request(
+                "GET", "/bridge/state", job_id=base[0] if base else (self.preview or {}).get("job"),
+            )
             if self.voice is not None:
                 if not self.voice.closed:
                     self.voice.remember_transfers(self.status.get("jobs") or [])
@@ -198,30 +201,41 @@ class LocalBackend:
         self.entry.runtime_data.coordinator.async_backend_contact(self.status.get("device", {}))
         return self.status
 
+    def _overlay_base(self) -> tuple[str, str] | None:
+        """Use the accepted composition's identity even if the preview save was interrupted."""
+        controller = self.entry.runtime_data.temporary_overlays
+        if controller is None or not controller.submitted_hash or not controller.submitted_job:
+            return None
+        return controller.submitted_job, controller.submitted_hash
+
+    @staticmethod
+    def _overlay_superseded(status: dict[str, Any], base: tuple[str, str]) -> bool:
+        replaced = status.get("superseded_art")
+        if isinstance(replaced, dict) and (replaced.get("job_id"), replaced.get("content_hash")) == base:
+            return True
+        # Older companions report only the jobs. Compare times from that same
+        # clock and keep a picture that has not yet been served.
+        jobs = status.get("jobs") or []
+        art = next((j for j in jobs if j.get("kind") == "art" and j.get("job_id") == base[0]), None)
+        if not art or art.get("state") == "transferring" or art.get("content_hash") != base[1]:
+            return False
+        served = art.get("served_at")
+        return isinstance(served, (float, int)) and any(
+            job.get("kind") == "voice" and isinstance(job.get("served_at"), (float, int))
+            and job["served_at"] > served for job in jobs
+        )
+
     async def _async_retire_replaced_overlays(self) -> None:
         """A late voice download can follow a newer artwork handoff."""
         runtime = self.entry.runtime_data
         controller = runtime.temporary_overlays
         preview, status = self.preview, self.status
-        if controller is None or not controller.submitted_hash or preview is None:
-            return
-        # Both times must come from the companion. An unserved picture can
-        # still be queued for the next poll, with its overlays intact.
-        jobs = status.get("jobs") or []
-        art = next((j for j in jobs if j.get("kind") == "art"
-                    and j.get("job_id") == preview.get("job")), None)
-        if (not art or art.get("state") == "transferring"
-            or art.get("content_hash") != controller.submitted_hash):
-            return
-        served = art.get("served_at")
-        if not isinstance(served, (float, int)) or not any(
-            job.get("kind") == "voice" and isinstance(job.get("served_at"), (float, int))
-            and job["served_at"] > served for job in jobs
-        ):
+        base = self._overlay_base()
+        if controller is None or base is None or not self._overlay_superseded(status, base):
             return
         async with runtime.upload_lock:
             if (self.preview is preview and self.status is status and self.voice is not None
-                and not self.voice.closed and controller.submitted_hash == art.get("content_hash")):
+                and not self.voice.closed and self._overlay_base() == base):
                 await controller.async_invalidate(upload_lock_held=True)
 
     def _changed(self) -> None:
@@ -320,13 +334,9 @@ class LocalBackend:
 
     async def async_deliver(self, packed: bytes, *, expires_at: float | None = None,
                             title: str | None = None, preview_png: bytes | None = None,
-                            source: dict[str, Any] | None = None, overlay_refresh: bool = False) -> None:
-        """Persist the request identity before an ambiguous HTTP exchange."""
-        overlay_base = None
-        if overlay_refresh and (base_id := (self.preview or {}).get("job")):
-            controller = self.entry.runtime_data.temporary_overlays
-            if controller is not None and controller.submitted_hash:
-                overlay_base = (base_id, controller.submitted_hash)
+                            source: dict[str, Any] | None = None, overlay_refresh: bool = False) -> str:
+        """Persist the request identity before sending and return the accepted job ID."""
+        overlay_base = self._overlay_base() if overlay_refresh else None
         digest = hashlib.sha256(packed).hexdigest()
         pending_expiry = self.pending.get("expires_at") if self.pending is not None else None
         if (self.pending is None or self.pending["hash"] != digest
@@ -365,10 +375,12 @@ class LocalBackend:
                 )
             except ValueError:
                 preview_png = None
-        self.set_preview(self.pending["id"], preview_png, title=title or "Artwork", source=source)
+        ident: str = self.pending["id"]
+        self.set_preview(ident, preview_png, title=title or "Artwork", source=source)
         # Keep the accepted identity through scheduler persistence. Deduplicate
         # repeated content unless its accepted expiry changes or elapses.
         await self.async_resume_delivery()
+        return ident
 
     async def async_resume_delivery(self) -> None:
         """Protect accepted artwork once the startup scheduler is available."""

@@ -309,20 +309,36 @@ must preserve this directory.
   uses the companion clock alone and preserves the picture on a tie.
   For older journals without a previous job ID, HA only replaces another
   preview if its HA timestamp predates the recording's admission to HA.
+- HA saves the clean artwork, accepted job ID and submitted content hash
+  together. An interrupted preview save no longer changes which picture
+  the overlays belong to. For older saves, HA can recover the ID from the
+  delivery journal when the hash matches, or from the last accepted preview
+  if a later request failed. When moving a queued LAN picture to the
+  companion, HA uses the clean picture's hash for the first refresh.
 - When the companion serves a voice file after serving that picture, HA
-  clears the matching overlay base. Each overlay refresh sends the picture's
+  clears the matching overlay base. An in-progress refresh releases playback
+  if the picture disappears while it waits. Each refresh sends the picture's
   ID and content hash in `X-Fraimic-Overlay-Job` and `X-Fraimic-Overlay-Hash`.
   The companion checks both transfer times before accepting a refresh,
   even if HA hasn't polled yet. An HTTP 412 with `overlay_superseded` tells
   HA to drop the stale overlays and let playback continue. A picture still
   waiting for delivery keeps its overlays. Manual sends remain available.
   Update both HA and the companion for these checks.
-- HA sends the preview ID in `X-Fraimic-Job` on `GET /bridge/state`. Alongside
-  the eight recent jobs, the companion includes the requested job and the
-  most recently served voice job for that frame if still retained and
-  missing from the snapshot. Optional telemetry text may be omitted to
+- HA sends the overlay base's job ID, or the preview ID if there is no base,
+  in `X-Fraimic-Job` on `GET /bridge/state`. The companion returns the eight
+  most recent jobs for that frame. It also includes the requested job and
+  the most recently served voice job if still retained and missing from
+  that list. Optional telemetry text may be omitted to
   keep the response within 4,095 bytes. Older companions return only the
   eight recent jobs.
+- When removing expired jobs, the companion keeps up to two records per
+  frame in SQLite. These contain the latest completed artwork transfer's
+  ID, hash and time, and the latest completed voice transfer's time alone.
+  Each newer transfer of the same kind replaces the previous record during
+  cleanup. This lets the companion report `superseded_art` and reject stale
+  refreshes after an extended HA outage. The records contain no tickets,
+  audio, transcripts or images. Transfers already purged before the upgrade
+  cannot be reconstructed.
 - An uncertain provider or command outcome is never invoked again for the same
   job ID. A later reconciliation can reuse a saved creation or return an uncertainty
   card. A failed initial request gets a short final error with no image URL, which
