@@ -9,7 +9,7 @@ function harness({ bytes = 100, deferred = false } = {}) {
   let Panel, nextTimer = 0;
   runInNewContext(source, {
     HTMLElement: class {}, customElements: { define: (_name, cls) => { Panel = cls; } },
-    URLSearchParams, AbortController, queueMicrotask, window: { devicePixelRatio: 2 },
+    URLSearchParams, AbortController, Event, queueMicrotask, window: { devicePixelRatio: 2 },
     ResizeObserver: class { observe() {} disconnect() {} },
     setTimeout: (callback) => { const id = ++nextTimer; timers.set(id, callback); return id; },
     clearTimeout: (id) => timers.delete(id),
@@ -86,6 +86,50 @@ test("a portrait without catalog dimensions gets a frame-shaped crop when the im
   expect(panel._detailOptions.crop).toEqual(draft);
 });
 
+for (const cause of ["download", "cached image", "signing"]) {
+  test(`a failed ${cause} offers a manual crop retry without losing the draft`, async () => {
+    const { panel } = harness();
+    const path = "/api/fraimic/gallery/image";
+    const image = Object.assign(new EventTarget(), {
+      isConnected: true, naturalWidth: 0, naturalHeight: 0, complete: cause !== "download",
+      dataset: { path }, src: cause === "signing" ? "" : "/signed",
+    });
+    const error = { hidden: true }, retry = new EventTarget();
+    const nodes = {
+      "[data-artwork-viewport]": { querySelector: () => image },
+      "[data-artwork-error]": error, "[data-artwork-retry]": retry,
+    };
+    const draft = panel._detailOptions.crop;
+    const renders = [];
+    Object.assign(panel._detail, { dimensions_known: false, image_url: path });
+    Object.assign(panel, {
+      _frames: [{ id: "frame", name: "Test frame", width: 1600, height: 1200 }],
+      _signedPaths: new Map(), _signedPathPromises: new Map(),
+      _hass: { callWS: async () => { throw new Error("Signing failed"); } },
+      _openModal(_title, body) { renders.push(body); }, _sizeArtworkPreview() {},
+      shadowRoot: { querySelector: (selector) => nodes[selector], querySelectorAll: () => [] },
+    });
+    if (image.src) panel._signedPaths.set(path, { path: image.src, expiresAt: Date.now() + 60000 });
+    panel._bindDetailModal();
+    await Promise.resolve();
+    if (cause === "signing") {
+      expect(error.hidden).toBe(true);
+      await panel._signImage(image);
+    } else if (cause === "download") {
+      image.dispatchEvent(new Event("error"));
+    }
+    expect(error.hidden).toBe(false);
+    expect(renders).toHaveLength(0);
+    expect(panel._detail.dimensions_known).toBe(false);
+    retry.dispatchEvent(new Event("click"));
+    expect(renders).toHaveLength(1);
+    expect(renders[0]).toContain(`data-path="${path}"`);
+    expect(renders[0]).toContain("data-artwork-retry");
+    expect(renders[0]).not.toContain("data-crop-command");
+    expect(panel._detailOptions.crop).toBe(draft);
+  });
+}
+
 test("fitted previews resample the native dots on resize and keep 1:1 inspection exact", () => {
   const { panel } = harness();
   delete panel._paintDetailPreview;
@@ -153,7 +197,7 @@ test("backend distinguishes voice recovery from empty history", () => {
   panel._backendStatus = { online: true, voice_recovering: true, requests: [] };
   const body = panel._backendBody();
   expect(body).toContain("Connected");
-  expect(body).toContain("Voice requests are paused");
+  expect(body).toContain("New voice requests are paused");
   expect(body).not.toContain("No voice requests");
   panel._backendStatus.voice_recovering = false;
   expect(panel._backendBody()).toContain("No voice requests");

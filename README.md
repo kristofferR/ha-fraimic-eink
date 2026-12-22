@@ -150,10 +150,14 @@ mode, “Show now” submits the image for a scheduled wake; it cannot wake a sl
 frame immediately. Hybrid uses the same scheduled delivery when the frame is
 asleep.
 
-The original artwork and crop controls appear immediately. Enable **Preview inside
-the crop (beta)** below Dithering to process only the selected area using the actual
-panel pixels and approximate Spectra 6 colours. Artwork outside the crop stays
-unchanged, and you can keep dragging and resizing the crop with preview enabled.
+With **Cover**, the crop controls appear once the picture dimensions are known.
+If the picture fails to load, choose **Retry image**. Your crop and display
+settings are preserved. You can still queue the picture while it loads.
+
+Enable **Preview inside the crop (beta)** below Dithering to process only the
+selected area using the actual panel pixels and approximate Spectra 6 colours.
+Artwork outside the crop stays unchanged. You can keep dragging and resizing
+the crop with preview enabled.
 Previews warm in the background when the panel opens, starting with the selected
 mode. Changing crop, fit or tone replaces the pending work; your selected mode
 takes priority. With artwork caching disabled, only the selected mode is warmed

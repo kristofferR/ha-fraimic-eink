@@ -255,7 +255,11 @@ must preserve this directory.
   running an Assist command or telling the companion to forward a recording.
   If storage fails, HA is stopping or the companion reports that the request
   has ended, HA declines the call. A refused forwarding write also leaves
-  the current artwork and its overlays intact.
+  the current artwork and its overlays intact. If the forwarding marker
+  reaches disk but verification fails, HA restores the previous state so
+  the companion can resume the same request if it still has the recording.
+  If the correction cannot be saved, HA carries it across entry reloads in
+  memory. A full HA restart can lose that correction.
 - If the companion restarts during processing, it can resubmit the same job ID
   while it still holds the recording. HA checks the journal before allowing any
   call. On a 503 the companion drops the audio from memory. It reports the
@@ -302,9 +306,12 @@ must preserve this directory.
   soon as it finishes. A later poll or cleanup retries any failed save.
   Unload waits up to 15 seconds for voice journal writes. If a write is
   still running, the frame can reload and play pictures. **Local backend**
-  shows that voice requests are paused. Wait until voice history returns
-  before recording again. HA reopens the journal automatically after the
-  previous writer finishes and applies any outcomes observed during the wait.
+  shows that new voice requests are paused. Wait until voice history returns
+  before recording again. During the pause a restarted companion can still
+  retrieve an unexpired, completed panel file with the same request ID,
+  recording and orientation. This requires no provider call or journal write.
+  When the previous writer finishes, HA reopens the journal automatically
+  and applies any outcomes observed during the wait.
   Once a library image is saved, a failed rendering or completion status
   write does not prevent HA from rendering and returning the panel file.
   If storage still fails during reload, HA passes unsaved completion and transfer

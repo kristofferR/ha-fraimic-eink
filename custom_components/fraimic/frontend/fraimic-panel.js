@@ -2115,6 +2115,7 @@ class FraimicPanel extends HTMLElement {
         <div class="detail-section-head"><h3>${h(this._frame.name)}</h3><span class="spacer"></span><span class="counter">${h(this._frame.width)} × ${h(this._frame.height)}${this._panelPpi ? ` · ${this._panelPpi} PPI` : ""}</span></div>
         <div class="artwork-viewport${this._previewEnabled && this._previewScale !== "fit" ? " zoomed" : ""}" data-artwork-viewport><div class="crop-stage" style="--art-aspect:${artAspect};--art-rotation:${detail.saved_rotation || 0}deg"><img ${this._imageAttrs(detail.image_url, `${detail.title}${detail.artist ? `, ${detail.artist}` : ""}`)} style="object-fit:${options.fit === "contain" ? "contain" : "fill"}">${cropWindow}</div></div>
         ${editable ? `<div class="crop-tools"><button class="btn small" data-crop-command="reset"><ha-icon icon="mdi:restore"></ha-icon> Reset</button><button class="btn small" data-crop-command="centre"><ha-icon icon="mdi:image-filter-center-focus"></ha-icon> Centre</button><button class="btn small" data-crop-command="in"><ha-icon icon="mdi:magnify-plus-outline"></ha-icon> Zoom in</button><button class="btn small" data-crop-command="out"><ha-icon icon="mdi:magnify-minus-outline"></ha-icon> Zoom out</button></div><p class="crop-hint"><ha-icon icon="mdi:cursor-move"></ha-icon> Drag the crop to choose what stays inside the frame.</p>` : `<p class="crop-hint">${h(fitNotes[options.fit])}.</p>`}
+        ${detail.dimensions_known === false ? '<div class="preview-status" data-artwork-error data-error="true" role="status" hidden>Could not load the picture for cropping. <button class="btn small" data-artwork-retry>Retry image</button></div>' : ""}
         ${this._detailPreviewTemplate()}
       </div>
       <aside class="detail-inspector" aria-label="Display settings">
@@ -2180,14 +2181,24 @@ class FraimicPanel extends HTMLElement {
       if (detail.dimensions_known === false) {
         // The catalog's 4:3 placeholder is only for layout. Keep edits and saved crops.
         const image = viewport.querySelector(".crop-stage img");
+        const error = this.shadowRoot.querySelector("[data-artwork-error]");
+        const failed = () => {
+          if (this._detail === detail && image.isConnected && error) error.hidden = false;
+        };
+        this.shadowRoot.querySelector("[data-artwork-retry]")?.addEventListener("click", () => {
+          this._signedPaths.delete(detail.image_url);
+          this._renderDetailModal();
+        });
         const measure = () => {
           if (this._detail !== detail || !image.isConnected || this._cropDragging) return;
-          if (!image.naturalWidth || !image.naturalHeight) return;
+          if (!image.naturalWidth || !image.naturalHeight) return failed();
           Object.assign(detail, { width: image.naturalWidth, height: image.naturalHeight, dimensions_known: true });
           options.crop ||= this._defaultCrop(detail, this._frame);
           this._renderDetailModal();
         };
-        if (image.complete && image.naturalWidth) queueMicrotask(measure);
+        image.addEventListener("error", failed, { once: true });
+        // An unsigned image with no src also reports complete.
+        if (image.complete && (image.naturalWidth || image.currentSrc || image.src)) queueMicrotask(measure);
         else image.addEventListener("load", measure, { once: true });
       }
       this._previewObserver = new ResizeObserver(() => {
@@ -3822,7 +3833,7 @@ class FraimicPanel extends HTMLElement {
     }).join("");
     const mode = status.voice_mode ? `<p class="auto-hint">Voice button: ${h(modes[status.voice_mode] || status.voice_mode)} · <button class="link-btn" data-ai-settings>Change in AI art</button></p>` : "";
     const history = status.voice_recovering
-      ? `<p class="auto-hint">Voice requests are paused while Home Assistant restores their history. Picture playback can continue.</p>`
+      ? `<p class="auto-hint">New voice requests are paused while Home Assistant restores the history. Picture playback and downloads of completed results can continue.</p>`
       : requests || `<p class="auto-hint">No voice requests in the last 24 hours.</p>`;
     return `<section class="auto-section"><div class="backend-tiles">${companion}${frame}${wake}</div></section>
       ${handoff}
@@ -3914,22 +3925,24 @@ class FraimicPanel extends HTMLElement {
     img.dataset.signing = "true";
     const cached = this._cachedSignedPath(path);
     if (cached) { if (img.isConnected) img.src = cached; return; }
-    let pending = this._signedPathPromises.get(path);
-    if (!pending) {
-      pending = this._hass.callWS({ type: "auth/sign_path", path, expires: 3600 })
-        .then((result) => {
-          this._signedPaths.set(path, { path: result.path, expiresAt: Date.now() + 55 * 60 * 1000 });
-          if (this._signedPaths.size > SIGNED_PATH_LIMIT) this._signedPaths.delete(this._signedPaths.keys().next().value);
-          return result.path;
-        })
-        .finally(() => this._signedPathPromises.delete(path));
-      this._signedPathPromises.set(path, pending);
-    }
     try {
+      let pending = this._signedPathPromises.get(path);
+      if (!pending) {
+        pending = this._hass.callWS({ type: "auth/sign_path", path, expires: 3600 })
+          .then((result) => {
+            if (!result.path) throw new Error("Missing signed image path");
+            this._signedPaths.set(path, { path: result.path, expiresAt: Date.now() + 55 * 60 * 1000 });
+            if (this._signedPaths.size > SIGNED_PATH_LIMIT) this._signedPaths.delete(this._signedPaths.keys().next().value);
+            return result.path;
+          })
+          .finally(() => this._signedPathPromises.delete(path));
+        this._signedPathPromises.set(path, pending);
+      }
       const signed = await pending;
       if (img.isConnected && img.dataset.path === path) img.src = signed;
     } catch (_error) {
       delete img.dataset.signing;
+      if (img.isConnected && img.dataset.path === path) img.dispatchEvent(new Event("error"));
     }
   }
 }

@@ -13,6 +13,7 @@ import logging
 import time
 import wave
 from collections.abc import AsyncIterator
+from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -32,6 +33,7 @@ from .render.card import result_card
 
 _LOGGER = logging.getLogger(__name__)
 MAX_VOICE_JOBS = 512
+VOICE_RESULT_TTL = 86400
 TERMINAL_TRANSFERS = {"failed", "cancelled", "expired", "uncertain"}
 DATA_PENDING_TRANSFERS = "pending_voice_transfers"
 DATA_VOICE_DRAINS = "voice_drains"
@@ -74,6 +76,14 @@ class ForwardToFraimic(Exception):
     """The voice mode asks the companion to send this recording to Fraimic."""
 
 
+@dataclass(slots=True)
+class _VoiceDrain:
+    """Keep one journal writer while allowing reads of completed panel files."""
+
+    task: asyncio.Task[None]
+    panels: dict[str, dict[str, Any]]
+
+
 class VoiceJobs:
     def __init__(self, hass: HomeAssistant, entry: FraimicConfigEntry) -> None:
         self.hass, self.entry = hass, entry
@@ -85,6 +95,7 @@ class VoiceJobs:
         self._dirty = False
         self.closed = False
         self.ready = False
+        self._recovering_panels: dict[str, dict[str, Any]] = {}
         self._opening: asyncio.Task[None] | None = None
         self.tasks: dict[str, asyncio.Task[bytes]] = {}
         self.lock = asyncio.Lock()
@@ -94,8 +105,9 @@ class VoiceJobs:
 
     async def async_setup(self) -> None:
         drain = self.hass.data[DOMAIN].get(DATA_VOICE_DRAINS, {}).get(self.entry.entry_id)
-        if drain is not None and not drain.done():
-            # Only voice needs the previous journal. Let playback start now.
+        if drain is not None and not drain.task.done():
+            # Only new requests need the previous journal. Files are immutable.
+            self._recovering_panels = drain.panels
             self._start_recovery()
             return
         await self._open()
@@ -109,7 +121,7 @@ class VoiceJobs:
     async def _recover(self) -> None:
         drain = self.hass.data[DOMAIN].get(DATA_VOICE_DRAINS, {}).get(self.entry.entry_id)
         if drain is not None:
-            await asyncio.shield(drain)
+            await asyncio.shield(drain.task)
         async with self.lock:
             if self.closed:
                 return
@@ -139,6 +151,7 @@ class VoiceJobs:
             await self._flush_changes()
             del pending[self.entry.entry_id]
         self.ready = True
+        self._recovering_panels = {}
         deferred = self.hass.data[DOMAIN].get(DATA_DEFERRED_REPORTS, {}).pop(self.entry.entry_id, {})
         if deferred:
             self._record_transfers(list(deferred.values()))
@@ -160,16 +173,25 @@ class VoiceJobs:
         self.closed = True
         drains = self.hass.data[DOMAIN].setdefault(DATA_VOICE_DRAINS, {})
         entry_id = self.entry.entry_id
-        if entry_id in drains and not drains[entry_id].done():
+        if entry_id in drains and not drains[entry_id].task.done():
             # This entry never owned the journal. Leave its predecessor in charge.
             if self._opening is not None:
                 self._opening.cancel()
+            for task in self.tasks.values():
+                task.cancel()
             return
         drain = self.hass.async_create_background_task(self._drain(), "fraimic-voice-drain")
-        drains[entry_id] = drain
-        drain.add_done_callback(lambda done: drains.pop(entry_id, None) if drains.get(entry_id) is done else None)
+        reservation = drains[entry_id] = _VoiceDrain(drain, self._recovering_panels)
+        drain.add_done_callback(lambda _: drains.pop(entry_id, None) if drains.get(entry_id) is reservation else None)
         _, pending = await asyncio.wait({drain}, timeout=SHUTDOWN_TIMEOUT)
         if pending:
+            # A partially opened journal may still contain superseded outcomes.
+            # Pass only the identity of results known to be complete.
+            if self.ready:
+                reservation.panels = {
+                    ident: {key: job[key] for key in ("state", "created", "hash", "orientation")}
+                    for ident, job in self.jobs.items() if job["state"] == "ready"
+                }
             _LOGGER.warning("Voice journal is still saving. Playback can resume while voice waits")
         else:
             drain.result()
@@ -207,6 +229,8 @@ class VoiceJobs:
         """Record an outcome before shutdown can cancel a worker waiting for the lock."""
         if job["state"] == state and job.get("outcome") == outcome:
             return
+        if state == "accepted" and job["state"] == "forwarded":
+            job.pop("mode", None)  # No forwarding authorization left HA.
         job["state"] = state
         if outcome is None:
             job.pop("outcome", None)
@@ -258,6 +282,10 @@ class VoiceJobs:
                 if not self._can_dispatch(ident):
                     raise HomeAssistantError("Voice processing stopped")
                 snapshot[ident].update(changes)
+                # A marker may reach disk even if read-back fails. Until verified,
+                # the in-memory state must be restored on the next successful write.
+                if changes:
+                    self._dirty = True
             deferred = self.hass.state is CoreState.stopping
             await self.store.async_save(snapshot)
             if deferred:
@@ -342,7 +370,7 @@ class VoiceJobs:
         for ident, job in list(self.jobs.items()):
             if ident in self.tasks:
                 continue
-            if job["created"] < now - 86400 and job["state"] != "expired":
+            if job["created"] < now - VOICE_RESULT_TTL and job["state"] != "expired":
                 # Keep a small replay tombstone longer than companion tickets.
                 job = self.jobs[ident] = {
                     "created": job["created"], "state": "expired", "delete_pending": True,
@@ -363,17 +391,20 @@ class VoiceJobs:
         await self._flush_changes()
 
     async def async_process(self, ident: str, audio: bytes, orientation: str) -> bytes:
-        if not self.ready:
-            raise HomeAssistantError("Voice journal is still recovering")
         pcm = await self.hass.async_add_executor_job(pcm_from_wav, audio)
         digest = hashlib.sha256(audio).hexdigest()
         async with self.lock:
             if self.closed:
                 raise HomeAssistantError("Voice processing stopped")
-            await self._cleanup()
-            if self.closed:
-                raise HomeAssistantError("Voice processing stopped")
-            job = self.jobs.get(ident)
+            if self.ready:
+                await self._cleanup()
+                if self.closed:
+                    raise HomeAssistantError("Voice processing stopped")
+                job = self.jobs.get(ident)
+            else:
+                job = self._recovering_panels.get(ident)
+                if job is None or job["created"] < time.time() - VOICE_RESULT_TTL:
+                    raise HomeAssistantError("Voice journal is still recovering")
             if job is not None and (job["hash"] != digest or job["orientation"] != orientation):
                 raise HomeAssistantError("Job content changed")
             if ident in self.tasks:
@@ -403,7 +434,11 @@ class VoiceJobs:
                     raise HomeAssistantError("Voice job is no longer active")
                 if job["state"] == "accepted" and self._voice().mode == "fraimic":
                     # A refused write must leave the current picture's overlays intact.
-                    await self._save(ident, state="forwarded", mode="fraimic")
+                    try:
+                        await self._save(ident, state="forwarded", mode="fraimic")
+                    except (HomeAssistantError, OSError):
+                        await self._flush_changes()
+                        raise
                     controller = self.entry.runtime_data.temporary_overlays
                     if controller is not None:
                         try:
@@ -417,15 +452,14 @@ class VoiceJobs:
                             raise
                     raise ForwardToFraimic
                 task = self.entry.async_create_background_task(
-                    self.hass, self._run(ident, pcm), f"fraimic-voice-{ident}"
+                    self.hass, self._run(ident, pcm, job), f"fraimic-voice-{ident}"
                 )
                 if not task.done():  # An eager task may have returned a frozen result already.
                     self.tasks[ident] = task
                     task.add_done_callback(lambda _: self.tasks.pop(ident, None))
         return await asyncio.shield(task)
 
-    async def _run(self, ident: str, pcm: bytes) -> bytes:
-        job = self.jobs[ident]
+    async def _run(self, ident: str, pcm: bytes, job: dict[str, Any]) -> bytes:
         panel = self.directory / f"{ident}.bin"
         scheduler = self.entry.runtime_data.scheduler
         if scheduler is not None:
@@ -510,6 +544,9 @@ class VoiceJobs:
         except asyncio.CancelledError:
             raise
         except Exception as err:
+            if self.jobs.get(ident) is not job:
+                # A read from the old writer's snapshot cannot update the journal.
+                raise HomeAssistantError("Frozen voice result unavailable") from err
             if job["state"] == "accepted":
                 # No call started. Undo any unverified marker so the companion
                 # can resubmit the same recording if it still owns it.

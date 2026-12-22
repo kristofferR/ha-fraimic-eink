@@ -858,6 +858,12 @@ async def test_stalled_voice_write_defers_only_voice_during_reload(
         voice.jobs[key] = {
             "state": "ready", "created": now, "hash": "digest", "orientation": "portrait",
         }
+    frozen, audio = "c" * 32, audio_fixture()
+    voice.jobs[frozen] = {
+        "state": "ready", "created": now, "hash": hashlib.sha256(audio).hexdigest(),
+        "orientation": "portrait",
+    }
+    await hass.async_add_executor_job((voice.directory / f"{frozen}.bin").write_bytes, b"frozen")
     await voice._save()
     started, release = asyncio.Event(), asyncio.Event()
     write = voice.store._async_write_data
@@ -888,12 +894,17 @@ async def test_stalled_voice_write_defers_only_voice_during_reload(
             assert backend.job_status(ident)["served_at"] == now
             with patch.object(VoiceJobs, "_open") as open_journal:
                 assert await asyncio.wait_for(hass.config_entries.async_reload(entry.entry_id), 2)
-                drain = hass.data[entry.domain][DATA_VOICE_DRAINS][entry.entry_id]
+                drain = hass.data[entry.domain][DATA_VOICE_DRAINS][entry.entry_id].task
                 assert voice.closed and not drain.done()
                 assert (await (await client.get(url)).json())["voice_recovering"]
                 interim = entry.runtime_data.backend
                 with pytest.raises(HomeAssistantError, match="recovering"):
-                    await interim.voice.async_process("a" * 32, audio_fixture(), "portrait")
+                    await interim.voice.async_process("a" * 32, audio, "portrait")
+                with pytest.raises(HomeAssistantError):
+                    await interim.voice.async_process(frozen, audio, "landscape")
+                with pytest.raises(HomeAssistantError):
+                    await interim.voice.async_process(frozen, audio[:-1] + b"1", "portrait")
+                assert await interim.voice.async_process(frozen, audio, "portrait") == b"frozen"
                 request.return_value = {"jobs": [{"job_id": other, "kind": "voice", "state": "failed"}]}
                 scheduler = entry.runtime_data.scheduler
                 with patch.object(scheduler, "_async_rotate") as rotate:
@@ -902,7 +913,12 @@ async def test_stalled_voice_write_defers_only_voice_during_reload(
                 request.return_value = {"jobs": []}
                 assert await asyncio.wait_for(hass.config_entries.async_reload(entry.entry_id), 2)
                 assert interim.voice.closed and not drain.done()
-                assert hass.data[entry.domain][DATA_VOICE_DRAINS][entry.entry_id] is drain
+                assert hass.data[entry.domain][DATA_VOICE_DRAINS][entry.entry_id].task is drain
+                replacement = entry.runtime_data.backend.voice
+                assert await replacement.async_process(frozen, audio, "portrait") == b"frozen"
+                with patch("custom_components.fraimic.backend_voice.time.time", return_value=now + 86401):
+                    with pytest.raises(HomeAssistantError):
+                        await replacement.async_process(frozen, audio, "portrait")
                 open_journal.assert_not_awaited()
         finally:
             release.set()
@@ -1096,6 +1112,41 @@ async def test_cancelled_forward_cannot_publish_a_late_authorization(
         restarted = VoiceJobs(hass, entry)
         await restarted.async_setup()
         assert restarted.jobs[ident]["state"] == "accepted"
+        with pytest.raises(ForwardToFraimic):
+            await restarted.async_process(ident, audio, "portrait")
+
+
+@pytest.mark.parametrize("read_only", [False, True])
+async def test_unverified_forward_is_retryable_after_reload(
+    hass: HomeAssistant, backend_entry: Any, read_only: bool,
+) -> None:
+    entry, _ = backend_entry
+    jobs = entry.runtime_data.backend.voice
+    ident, audio = "f" * 32, audio_fixture()
+    load = jobs.store.async_load
+
+    async def fail_verification() -> dict:
+        saved = await load()
+        if saved[ident]["state"] == "forwarded":
+            if read_only:
+                jobs.store.make_read_only()
+            raise OSError("Verification unavailable")
+        return saved
+
+    with patch.object(VoiceJobs, "_voice", return_value=VoiceSettings(mode="fraimic")):
+        with (
+            patch.object(jobs.store, "async_load", fail_verification),
+            patch.object(entry.runtime_data.temporary_overlays, "async_invalidate") as invalidate,
+            pytest.raises(OSError, match="Verification unavailable"),
+        ):
+            await jobs.async_process(ident, audio, "portrait")
+        invalidate.assert_not_awaited()
+        assert (await load())[ident]["state"] == ("forwarded" if read_only else "accepted")
+        await jobs.async_shutdown()
+        restarted = VoiceJobs(hass, entry)
+        await restarted.async_setup()
+        assert restarted.jobs[ident]["state"] == "accepted"
+        assert "mode" not in restarted.jobs[ident]  # The panel must not claim the recording was sent.
         with pytest.raises(ForwardToFraimic):
             await restarted.async_process(ident, audio, "portrait")
 
