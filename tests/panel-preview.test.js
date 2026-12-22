@@ -147,6 +147,18 @@ test("terminal handoffs explain why delivery is no longer offered", () => {
   }
 });
 
+test("backend distinguishes voice recovery from empty history", () => {
+  const { panel } = harness();
+  panel._frames = [];
+  panel._backendStatus = { online: true, voice_recovering: true, requests: [] };
+  const body = panel._backendBody();
+  expect(body).toContain("Connected");
+  expect(body).toContain("Voice requests are paused");
+  expect(body).not.toContain("No voice requests");
+  panel._backendStatus.voice_recovering = false;
+  expect(panel._backendBody()).toContain("No voice requests");
+});
+
 test("opening warms all dither modes without decoding or displaying them", async () => {
   const h = harness();
   h.panel._queueDetailPreview();

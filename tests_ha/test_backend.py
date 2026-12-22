@@ -845,16 +845,19 @@ async def test_overlapping_polls_save_new_outcomes_without_waiting_for_another_p
     assert saved[second]["transfer"]["state"] == "failed"
 
 
-async def test_stalled_voice_write_defers_replacement_until_drain(
-    hass: HomeAssistant, backend_entry: Any,
+async def test_stalled_voice_write_defers_only_voice_during_reload(
+    hass: HomeAssistant, backend_entry: Any, hass_client: Any,
 ) -> None:
     entry, request = backend_entry
     backend = entry.runtime_data.backend
     voice = backend.voice
-    ident, now = "e" * 32, dt_util.utcnow().timestamp()
-    voice.jobs[ident] = {
-        "state": "ready", "created": now, "hash": "digest", "orientation": "portrait",
-    }
+    client = await hass_client()
+    url = f"/api/fraimic/backend/status/{entry.entry_id}"
+    ident, other, now = "e" * 32, "f" * 32, dt_util.utcnow().timestamp()
+    for key in (ident, other):
+        voice.jobs[key] = {
+            "state": "ready", "created": now, "hash": "digest", "orientation": "portrait",
+        }
     await voice._save()
     started, release = asyncio.Event(), asyncio.Event()
     write = voice.store._async_write_data
@@ -883,20 +886,34 @@ async def test_stalled_voice_write_defers_replacement_until_drain(
                     await asyncio.wait_for(scheduler._async_tick(), 2)
                 rotate.assert_awaited_once_with(force=False)
             assert backend.job_status(ident)["served_at"] == now
-            with patch.object(VoiceJobs, "async_setup") as open_journal:
-                assert not await asyncio.wait_for(hass.config_entries.async_reload(entry.entry_id), 2)
-                assert entry.state is ConfigEntryState.SETUP_RETRY
+            with patch.object(VoiceJobs, "_open") as open_journal:
+                assert await asyncio.wait_for(hass.config_entries.async_reload(entry.entry_id), 2)
+                drain = hass.data[entry.domain][DATA_VOICE_DRAINS][entry.entry_id]
+                assert voice.closed and not drain.done()
+                assert (await (await client.get(url)).json())["voice_recovering"]
+                interim = entry.runtime_data.backend
+                with pytest.raises(HomeAssistantError, match="recovering"):
+                    await interim.voice.async_process("a" * 32, audio_fixture(), "portrait")
+                request.return_value = {"jobs": [{"job_id": other, "kind": "voice", "state": "failed"}]}
+                scheduler = entry.runtime_data.scheduler
+                with patch.object(scheduler, "_async_rotate") as rotate:
+                    await asyncio.wait_for(scheduler._async_tick(), 2)
+                    rotate.assert_awaited_once_with(force=False)
+                request.return_value = {"jobs": []}
+                assert await asyncio.wait_for(hass.config_entries.async_reload(entry.entry_id), 2)
+                assert interim.voice.closed and not drain.done()
+                assert hass.data[entry.domain][DATA_VOICE_DRAINS][entry.entry_id] is drain
                 open_journal.assert_not_awaited()
-            drain = hass.data[entry.domain][DATA_VOICE_DRAINS][entry.entry_id]
-            assert voice.closed and not drain.done()
         finally:
             release.set()
             await asyncio.gather(poll, return_exceptions=True)
         await asyncio.wait_for(asyncio.shield(drain), 2)
-        assert await hass.config_entries.async_reload(entry.entry_id)
         replacement = entry.runtime_data.backend.voice
-        assert replacement is not voice
-        assert replacement.jobs[ident]["transfer"]["served_at"] == now
+        await asyncio.wait_for(replacement._opening, 2)
+        assert not (await (await client.get(url)).json())["voice_recovering"]
+        saved = await replacement.store.async_load()
+        assert saved[ident]["transfer"]["served_at"] == now
+        assert saved[other]["transfer"]["state"] == "failed"
 
 
 @pytest.mark.parametrize("retry_setup", [False, True])

@@ -244,7 +244,7 @@ async def test_voice_result_survives_art_cancellation_journal_failure(service, m
     if restart:
         # Simulate losing in-memory cancellation state before the next retry.
         backend.jobs = persisted
-        backend._pending_terminal.clear()
+        backend._pending_saves.clear()
     second = await finalize(client, signed)
     assert second.status == 200
     assert await first.read() == await second.read()
@@ -344,14 +344,14 @@ async def test_disconnected_finalize_waiter_does_not_cancel_work(service):
     assert reply.status == 200
 
 
-@pytest.mark.parametrize("interrupt", ["disconnect", "repeated", "storage"])
+@pytest.mark.parametrize("interrupt", ["disconnect", "repeated", "storage", "rollback"])
 async def test_interrupted_initial_write_preserves_last_attempt(service, monkeypatch, interrupt):
-    backend, client, _, _ = service
+    backend, client, now, _ = service
     ident = "e" * 32
     await client.post("/bridge/delivery", headers={**AUTH, "X-Fraimic-Job": ident}, data=PANEL)
     job = backend.jobs[ident]
     job.attempts = MAX_PANEL_ATTEMPTS - 1
-    previous_busy = job.busy_until
+    previous_busy = job.busy_until = now[0] + 30
     await backend._save(job)
     save, loop = backend.store.save, asyncio.get_running_loop()
     started, release = asyncio.Event(), threading.Event()
@@ -361,8 +361,14 @@ async def test_interrupted_initial_write_preserves_last_attempt(service, monkeyp
         if snapshot.state == "transferring":
             if interrupt == "storage":
                 raise OSError("journal unavailable")
+            if interrupt == "rollback":
+                save(snapshot)
             loop.call_soon_threadsafe(started.set)
             assert release.wait(5)
+            if interrupt == "rollback":
+                return
+        elif interrupt == "rollback":
+            raise OSError("rollback unavailable")
         save(snapshot)
 
     request = make_mocked_request("GET", "/panel", match_info={"ticket": job.asset_ticket})
@@ -383,12 +389,60 @@ async def test_interrupted_initial_write_preserves_last_attempt(service, monkeyp
                 release.set()
                 await asyncio.gather(handler, return_exceptions=True)
             assert handler.cancelled()
+            if interrupt == "rollback":
+                await backend._expire()  # Still unavailable on the first retry.
+                stale, _, _ = await asyncio.to_thread(backend.store.load)
+                assert stale[ident].state == "transferring"
+                assert stale[ident].attempts == MAX_PANEL_ATTEMPTS
+    await backend._expire()
     persisted, _, _ = await asyncio.to_thread(backend.store.load)
     for record in (job, persisted[ident]):
         assert record.state == "ready" and record.asset == PANEL
         assert record.attempts == MAX_PANEL_ATTEMPTS - 1
         assert record.busy_until == previous_busy
     assert await (await client.get(f"/panel/{job.asset_ticket}")).read() == PANEL
+
+
+async def test_stalled_write_releases_handler_without_rollback_overtaking_it(service, monkeypatch):
+    backend, client, _, _ = service
+    ident = "d" * 32
+    await client.post("/bridge/delivery", headers={**AUTH, "X-Fraimic-Job": ident}, data=PANEL)
+    job = backend.jobs[ident]
+    save, loop = backend.store.save, asyncio.get_running_loop()
+    started, restored, release = asyncio.Event(), asyncio.Event(), threading.Event()
+    order = []
+
+    def stall(record):
+        order.append(record.state)
+        if record.state == "transferring":
+            loop.call_soon_threadsafe(started.set)
+            assert release.wait(5)
+        save(record)
+        if record.state == "ready":
+            loop.call_soon_threadsafe(restored.set)
+
+    monkeypatch.setattr(backend.store, "save", stall)
+    monkeypatch.setattr("fraimic_backend.server.TRANSFER_TIMEOUT", 0.05)
+    request = make_mocked_request("GET", "/panel", match_info={"ticket": job.asset_ticket})
+    handler = asyncio.create_task(backend.panel(request))
+    try:
+        await asyncio.wait_for(started.wait(), 2)
+        for _ in range(3):
+            handler.cancel()
+            await asyncio.sleep(0)
+        done, _ = await asyncio.wait({handler}, timeout=1)
+        assert done and handler.cancelled()
+        assert not backend.lock.locked()
+        assert order == ["transferring"]
+        await asyncio.wait_for(backend.close(), 1)
+    finally:
+        release.set()
+        await asyncio.gather(handler, return_exceptions=True)
+    await asyncio.wait_for(restored.wait(), 2)
+    persisted, _, _ = await asyncio.to_thread(backend.store.load)
+    assert order == ["transferring", "ready"]
+    assert persisted[ident].state == "ready" and persisted[ident].attempts == 0
+    assert persisted[ident].asset == PANEL
 
 
 @pytest.mark.parametrize("failures, served", [(1, False), (4, False), (1, True)])

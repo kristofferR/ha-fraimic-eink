@@ -35,6 +35,7 @@ MAX_VOICE_JOBS = 512
 TERMINAL_TRANSFERS = {"failed", "cancelled", "expired", "uncertain"}
 DATA_PENDING_TRANSFERS = "pending_voice_transfers"
 DATA_VOICE_DRAINS = "voice_drains"
+DATA_DEFERRED_REPORTS = "deferred_voice_reports"
 SHUTDOWN_TIMEOUT = 15
 
 
@@ -83,6 +84,8 @@ class VoiceJobs:
         self.jobs: dict[str, dict[str, Any]] = {}
         self._dirty = False
         self.closed = False
+        self.ready = False
+        self._opening: asyncio.Task[None] | None = None
         self.tasks: dict[str, asyncio.Task[bytes]] = {}
         self.lock = asyncio.Lock()
         self._write_lock = asyncio.Lock()
@@ -90,6 +93,32 @@ class VoiceJobs:
         self._history_pending = False
 
     async def async_setup(self) -> None:
+        drain = self.hass.data[DOMAIN].get(DATA_VOICE_DRAINS, {}).get(self.entry.entry_id)
+        if drain is not None and not drain.done():
+            # Only voice needs the previous journal. Let playback start now.
+            self._start_recovery()
+            return
+        await self._open()
+
+    def _start_recovery(self) -> None:
+        if self._opening is None or self._opening.done():
+            self._opening = self.hass.async_create_background_task(
+                self._recover(), "fraimic-voice-recovery"
+            )
+
+    async def _recover(self) -> None:
+        drain = self.hass.data[DOMAIN].get(DATA_VOICE_DRAINS, {}).get(self.entry.entry_id)
+        if drain is not None:
+            await asyncio.shield(drain)
+        async with self.lock:
+            if self.closed:
+                return
+            try:
+                await self._open()
+            except (HomeAssistantError, OSError):
+                _LOGGER.warning("Could not reopen the voice journal. A later poll will retry")
+
+    async def _open(self) -> None:
         self.jobs = await self.store.async_load() or {}
         await self.hass.async_add_executor_job(lambda: self.directory.mkdir(parents=True, exist_ok=True, mode=0o700))
         # Processing records stay uncertain. Only an already-saved library
@@ -109,6 +138,11 @@ class VoiceJobs:
             self._record_transfers(reports)
             await self._flush_changes()
             del pending[self.entry.entry_id]
+        self.ready = True
+        deferred = self.hass.data[DOMAIN].get(DATA_DEFERRED_REPORTS, {}).pop(self.entry.entry_id, {})
+        if deferred:
+            self._record_transfers(list(deferred.values()))
+            await self._flush_changes()
 
     def _manager(self) -> AiArtManager:
         manager = get_ai_manager(self.hass)
@@ -126,12 +160,17 @@ class VoiceJobs:
         self.closed = True
         drains = self.hass.data[DOMAIN].setdefault(DATA_VOICE_DRAINS, {})
         entry_id = self.entry.entry_id
+        if entry_id in drains and not drains[entry_id].done():
+            # This entry never owned the journal. Leave its predecessor in charge.
+            if self._opening is not None:
+                self._opening.cancel()
+            return
         drain = self.hass.async_create_background_task(self._drain(), "fraimic-voice-drain")
         drains[entry_id] = drain
-        drain.add_done_callback(lambda _: drains.pop(entry_id, None))
+        drain.add_done_callback(lambda done: drains.pop(entry_id, None) if drains.get(entry_id) is done else None)
         _, pending = await asyncio.wait({drain}, timeout=SHUTDOWN_TIMEOUT)
         if pending:
-            _LOGGER.warning("Voice journal is still saving. Frame setup will retry until it finishes")
+            _LOGGER.warning("Voice journal is still saving. Playback can resume while voice waits")
         else:
             drain.result()
 
@@ -245,6 +284,25 @@ class VoiceJobs:
         """Capture a poll immediately without making playback wait for storage."""
         if self.closed:
             return
+        if not self.ready:
+            # A second reload or a busy companion can evict a report before
+            # the previous writer releases the journal. Keep only outcomes.
+            deferred = self.hass.data[DOMAIN].setdefault(DATA_DEFERRED_REPORTS, {}).setdefault(
+                self.entry.entry_id, {}
+            )
+            for report in reports:
+                ident = report.get("job_id")
+                if not ident or report.get("kind") == "art":
+                    continue
+                served, state = report.get("served_at"), report.get("state")
+                if served is None and state not in TERMINAL_TRANSFERS:
+                    continue
+                if deferred.get(ident, {}).get("served_at") is None:
+                    deferred[ident] = {"job_id": ident, "state": state, "served_at": served}
+                if len(deferred) > MAX_VOICE_JOBS:
+                    deferred.pop(next(iter(deferred)))
+            self._start_recovery()
+            return
         self._record_transfers(reports)
         if not self._dirty:
             return
@@ -305,6 +363,8 @@ class VoiceJobs:
         await self._flush_changes()
 
     async def async_process(self, ident: str, audio: bytes, orientation: str) -> bytes:
+        if not self.ready:
+            raise HomeAssistantError("Voice journal is still recovering")
         pcm = await self.hass.async_add_executor_job(pcm_from_wav, audio)
         digest = hashlib.sha256(audio).hexdigest()
         async with self.lock:

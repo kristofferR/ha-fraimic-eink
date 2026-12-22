@@ -10,6 +10,8 @@ import logging
 import secrets
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
+from dataclasses import replace
+from functools import partial
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -20,7 +22,7 @@ from .model import (
     ART_TTL, ASSET_TTL, JOB_TTL, MAX_AUDIO, MAX_JOBS, MAX_JSON, MAX_PANEL, MAX_PANEL_ATTEMPTS,
     MAX_STORAGE, TERMINAL, Device, Job, origin, validate_panel, validate_wav,
 )
-from .store import Store
+from .store import JournalWriter, Store
 
 VoiceProcessor = Callable[[Device, Job], Awaitable[bytes]]
 # Fraimic's own API, used only when HA's voice mode hands a recording to
@@ -28,6 +30,7 @@ VoiceProcessor = Callable[[Device, Job], Awaitable[bytes]]
 VENDOR_URL = "https://origin.fraimic.com"
 _NO_USER = object()
 _LOGGER = logging.getLogger(__name__)
+TRANSFER_TIMEOUT = 6  # Allow SQLite's five-second busy timeout.
 
 
 def response(body: object, status: int = 200) -> web.Response:
@@ -79,21 +82,6 @@ async def json_body(request: web.Request) -> dict[str, object]:
     return data
 
 
-async def _commit_transfer(update: Awaitable[None]) -> None:
-    """Finish journal transitions in order even if the HTTP client disconnects."""
-    task = asyncio.ensure_future(update)
-    cancelled = None
-    while not task.done():
-        try:
-            # Cancelling wait never cancels the SQLite writer, even repeatedly.
-            await asyncio.wait({task})
-        except asyncio.CancelledError as err:
-            cancelled = err
-    task.result()
-    if cancelled is not None:
-        raise cancelled
-
-
 class Backend:
     def __init__(self, devices: list[Device], public_url: str, database: Path,
                  *, process_voice: VoiceProcessor | None = None,
@@ -108,7 +96,8 @@ class Backend:
         self.store = Store(database)
         self.clock = clock
         self.jobs: dict[str, Job] = {}
-        self._pending_terminal: set[str] = set()
+        self._pending_saves: set[str] = set()
+        self._transfers: set[asyncio.Future[None]] = set()
         self.wakes: dict[str, int | None] = {}
         self.telemetry: dict[str, dict[str, object]] = {}
         self.lock = asyncio.Lock()
@@ -116,20 +105,53 @@ class Backend:
         self.session: aiohttp.ClientSession | None = None
         self.process_voice = process_voice or self._ha_voice
 
-    async def _save(self, job: Job) -> None:
+    async def _commit_transfer(self, update: Awaitable[None]) -> None:
+        """Give a disconnected request a bounded wait for its journal update."""
+        task = asyncio.ensure_future(update)
+        self._transfers.add(task)
+        task.add_done_callback(self._transfers.discard)
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + TRANSFER_TIMEOUT
+            while not task.done() and (remaining := deadline - loop.time()) > 0:
+                try:
+                    await asyncio.wait({task}, timeout=remaining)
+                except asyncio.CancelledError:
+                    continue  # Repeated cancellation does not extend the deadline.
+            # Completion can still be waiting for the service lock. Keep it
+            # owned until it finishes or the backend shuts down.
+            task.add_done_callback(lambda done: None if done.cancelled() else done.exception())
+            raise
+
+    async def _save(self, job: Job, *, deadline: float | None = None) -> None:
         # HA remembers terminal reports across restarts. Only publish one
         # once SQLite can no longer restore the previous active job.
         if job.state in TERMINAL:
-            self._pending_terminal.add(job.id)
-        await asyncio.to_thread(self.store.save, job)
-        self._pending_terminal.discard(job.id)
+            self._pending_saves.add(job.id)
+        snapshot = replace(job)
+        if deadline is None and job.id in self._pending_saves:
+            deadline = asyncio.get_running_loop().time() + TRANSFER_TIMEOUT
+        async with asyncio.timeout_at(deadline):
+            await self.writer.write(partial(self.store.save, snapshot))
+        if job == snapshot:
+            self._pending_saves.discard(job.id)
 
     async def setup(self) -> None:
         self.jobs, self.wakes, self.telemetry = await asyncio.to_thread(self.store.load)
         for device in self.devices.values():
             binding = hashlib.sha256(f"{device.device_key}\0{device.user_id}\0{device.display_type}".encode()).hexdigest()
             await asyncio.to_thread(self.store.enroll, device.id, binding)
-        self.session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=500))
+        self.writer = JournalWriter()
+        try:
+            await self._restore_jobs()
+            self.session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=500))
+        except BaseException:
+            self.writer.close()
+            raise
+
+    async def _restore_jobs(self) -> None:
         async with self.lock:
             for job in self.jobs.values():
                 if job.state == "processing":
@@ -145,10 +167,11 @@ class Backend:
             await self._expire()
 
     async def close(self) -> None:
-        tasks = list(self.tasks.values())
+        tasks = [*self.tasks.values(), *self._transfers]
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        self.writer.close()
         if self.session:
             await self.session.close()
 
@@ -161,25 +184,30 @@ class Backend:
             if (job.kind == "art" and job.state == "ready" and job.offered_at is None
                 and any(v.device == job.device and v.created >= job.created for v in completed_voices)):
                 await self._end_job(job, "cancelled")
-            elif job.id in self._pending_terminal:
-                await self._end_job(job, job.state)
+            elif job.id in self._pending_saves:
+                await self._save_outcome(job)
             if job.expires <= now and job.state not in TERMINAL:
                 job.state = "expired"
                 job.audio = job.asset = b""
                 await self._save(job)
             if job.state in TERMINAL and job.expires + 86400 <= now:
-                await asyncio.to_thread(self.store.delete, job.id)
+                await self.writer.write(partial(self.store.delete, job.id))
                 del self.jobs[job.id]
-                self._pending_terminal.discard(job.id)
+                self._pending_saves.discard(job.id)
+
+    async def _save_outcome(self, job: Job, *, deadline: float | None = None) -> None:
+        """Retry the latest state, including rollbacks that still own a panel."""
+        self._pending_saves.add(job.id)
+        try:
+            await self._save(job, deadline=deadline)
+        except Exception as error:
+            _LOGGER.error("Job outcome could not be saved (%s); retrying on the next tick",
+                          type(error).__name__)
 
     async def _end_job(self, job: Job, state: str) -> None:
         """Stop serving the job immediately, retrying failed writes on cleanup."""
         job.state, job.audio, job.asset = state, b"", b""
-        try:
-            await self._save(job)
-        except Exception as error:
-            _LOGGER.error("Job outcome could not be saved (%s); retrying on the next tick",
-                          type(error).__name__)
+        await self._save_outcome(job)
 
     def _capacity(self, extra: int = 0) -> None:
         active = [j for j in self.jobs.values() if j.state not in TERMINAL]
@@ -238,7 +266,7 @@ class Backend:
                 if 0 <= percent <= 100:
                     telemetry["battery_percent"] = percent
             self.telemetry[device.id] = telemetry
-            await asyncio.to_thread(self.store.telemetry, device.id, telemetry)
+            await self.writer.write(partial(self.store.telemetry, device.id, telemetry))
             body: dict[str, object] = {
                 "has_new_upload": False, "presigned_url": None, "firmware": None,
                 "next_image_utc": self._next_wake(device),
@@ -460,12 +488,15 @@ class Backend:
             previous = job.state, job.attempts, job.busy_until
             job.state, job.attempts = "transferring", job.attempts + 1
             job.busy_until = self.clock() + 180
+            # The initial write and any rollback share one wait budget. Even
+            # at the deadline the writer accepts the rollback before awaiting.
+            deadline = asyncio.get_running_loop().time() + TRANSFER_TIMEOUT
             try:
-                await _commit_transfer(self._save(job))
+                await self._commit_transfer(self._save(job, deadline=deadline))
             except (asyncio.CancelledError, Exception):
                 # Streaming never began. Keep the attempt and the old render guard.
                 job.state, job.attempts, job.busy_until = previous
-                await _commit_transfer(self._save(job))
+                await self._commit_transfer(self._save_outcome(job, deadline=deadline))
                 raise
             data = job.asset
         reply = web.StreamResponse(headers={"Content-Type": "application/octet-stream",
@@ -480,7 +511,7 @@ class Backend:
                 complete = True
             return reply
         finally:
-            await _commit_transfer(self._finish_transfer(job, complete))
+            await self._commit_transfer(self._finish_transfer(job, complete))
 
     async def _finish_transfer(self, job: Job, complete: bool) -> None:
         async with self.lock:
@@ -494,14 +525,14 @@ class Backend:
             else:
                 job.restore_transfer_state()
             job.busy_until = now + self.devices[job.device].settle
-            await self._save(job)
+            await self._save_outcome(job)
 
     async def state(self, request: web.Request) -> web.Response:
         device = self._bridge(request)
         async with self.lock:
             await self._expire()
-            jobs = [j for j in self.jobs.values()
-                    if j.device == device.id and j.id not in self._pending_terminal]
+            jobs = [j for j in self.jobs.values() if j.device == device.id
+                    and not (j.state in TERMINAL and j.id in self._pending_saves)]
             return response({"busy": self._busy(device), "next_image_utc": self._next_wake(device),
                              "device": self.telemetry.get(device.id, {}),
                              "jobs": [j.status() for j in jobs[-8:]]})
@@ -513,7 +544,7 @@ class Backend:
         if wake is not None and (type(wake) is not int or not self.clock() + 30 < wake < self.clock() + 366 * 86400):
             raise ValueError("Wake must be a future whole-second UTC epoch")
         async with self.lock:
-            await asyncio.to_thread(self.store.wake, device.id, wake)
+            await self.writer.write(partial(self.store.wake, device.id, wake))
             self.wakes[device.id] = wake
         return response({"next_image_utc": wake})
 

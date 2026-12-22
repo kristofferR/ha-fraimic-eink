@@ -89,11 +89,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: FraimicConfigEntry) -> b
     # Domain-wide singletons (shared by every frame): the media library and the
     # HTTP API. Created by whichever entry loads first.
     domain_data = hass.data.setdefault(DOMAIN, {})
-    if entry.options.get(CONF_DELIVERY_MODE) == DELIVERY_BACKEND:
-        from .backend_voice import DATA_VOICE_DRAINS
-
-        if entry.entry_id in domain_data.get(DATA_VOICE_DRAINS, {}):
-            raise ConfigEntryNotReady("Waiting for the previous voice journal write to finish")
     domain_lock = domain_data.setdefault("domain_setup_lock", asyncio.Lock())
     async with domain_lock:
         if DATA_ARTWORK_CACHE not in domain_data:

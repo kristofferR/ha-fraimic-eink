@@ -366,7 +366,7 @@ class BackendStatusView(HomeAssistantView):
         voice = backend.voice
         requests = []
         cutoff = time.time() - 86400
-        jobs = sorted(((ident, job) for ident, job in (voice.jobs if voice is not None else {}).items()
+        jobs = sorted(((ident, job) for ident, job in (voice.jobs if voice is not None and voice.ready else {}).items()
                        if job["created"] >= cutoff),
                       key=lambda item: item[1]["created"], reverse=True)
         for ident, job in jobs:
@@ -417,6 +417,7 @@ class BackendStatusView(HomeAssistantView):
             "next_wake": iso(backend.next_wake),
             "missed_wake": iso(backend.missed_wake(coordinator.last_seen)),
             "voice_mode": manager.voice(entry.entry_id).mode if manager is not None else None,
+            "voice_recovering": voice is not None and not voice.ready,
             "requests": requests,
         })
 

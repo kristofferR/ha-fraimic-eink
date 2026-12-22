@@ -3821,9 +3821,12 @@ class FraimicPanel extends HTMLElement {
       return request.image_id ? `<button class="voice-request" data-detail="saved:${h(request.image_id)}" aria-label="Open the picture for ${h(what)}">${inner}</button>` : `<div class="voice-request">${inner}</div>`;
     }).join("");
     const mode = status.voice_mode ? `<p class="auto-hint">Voice button: ${h(modes[status.voice_mode] || status.voice_mode)} · <button class="link-btn" data-ai-settings>Change in AI art</button></p>` : "";
+    const history = status.voice_recovering
+      ? `<p class="auto-hint">Voice requests are paused while Home Assistant restores their history. Picture playback can continue.</p>`
+      : requests || `<p class="auto-hint">No voice requests in the last 24 hours.</p>`;
     return `<section class="auto-section"><div class="backend-tiles">${companion}${frame}${wake}</div></section>
       ${handoff}
-      <section class="auto-section"><h3>Voice requests</h3>${mode}<div>${requests || `<p class="auto-hint">No voice requests in the last 24 hours.</p>`}</div></section>`;
+      <section class="auto-section"><h3>Voice requests</h3>${mode}<div>${history}</div></section>`;
   }
 
   _untilLabel(iso) {

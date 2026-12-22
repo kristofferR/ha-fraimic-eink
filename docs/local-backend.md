@@ -270,16 +270,22 @@ must preserve this directory.
   job ID. A later reconciliation can reuse a saved creation or return an uncertainty
   card. A failed initial request gets a short final error with no image URL, which
   stock firmware presents as failure and leaves the previous picture in place.
-- Frozen voice assets expire after one hour without a download; scheduled art
+- Frozen voice assets expire after one hour without a download. Scheduled art
   expires after seven days or its earlier composition deadline. Served assets
-  remain available for up to three minutes for bounded retries. If a later
-  retry breaks, the original transfer stays recorded as served, even across
-  restarts. If the initial journal write fails or is cancelled before
-  streaming starts, the companion restores the previous attempt count
-  and render guard. Four interrupted streams with no completed transfer
-  mark the job failed and release its panel bytes. Voice history saves observed
-  outcomes across reloads and after a request leaves the companion's
-  eight-job snapshot. A recording awaiting same-ID recovery shows Working.
+  remain available for up to three minutes for bounded retries. A broken retry
+  preserves a previously saved transfer. Four interrupted streams with no
+  completed transfer mark the job failed and release its panel bytes.
+- The initial SQLite write and any rollback share a six-second deadline.
+  If the write fails or the client disconnects during it, the companion
+  restores the previous attempt count and render guard in memory. The writer
+  processes the rollback after the original write. Cleanup retries unsaved
+  outcomes. The companion can exit even if storage stalls. If it exits
+  before the rollback reaches disk, the last committed record can still
+  count the attempt. If that exhausts the ticket, queue the picture again
+  or make a new recording.
+- Voice history saves observed outcomes across reloads and after a request
+  leaves the companion's eight-job snapshot. A recording awaiting same-ID
+  recovery shows Working.
   If the companion ends a request while HA still has an earlier processing
   step on disk, HA keeps the terminal report and won't forward the recording again.
   A cached ticket past its deadline shows Unavailable even while offline.
@@ -294,9 +300,11 @@ must preserve this directory.
   in memory and saves it in the background so playback can continue during
   slow writes. Updates that arrive during a write are saved together as
   soon as it finishes. A later poll or cleanup retries any failed save.
-  Unload waits up to 15 seconds for voice journal writes. If one is still
-  running, HA retries setup for that frame until the old writer finishes,
-  protecting the journal from stale data.
+  Unload waits up to 15 seconds for voice journal writes. If a write is
+  still running, the frame can reload and play pictures. **Local backend**
+  shows that voice requests are paused. Wait until voice history returns
+  before recording again. HA reopens the journal automatically after the
+  previous writer finishes and applies any outcomes observed during the wait.
   Once a library image is saved, a failed rendering or completion status
   write does not prevent HA from rendering and returning the panel file.
   If storage still fails during reload, HA passes unsaved completion and transfer
