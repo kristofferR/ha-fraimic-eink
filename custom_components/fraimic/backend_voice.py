@@ -94,7 +94,13 @@ class VoiceJobs:
         pending = self.hass.data[DOMAIN].get(DATA_PENDING_TRANSFERS, {})
         if self.entry.entry_id in pending:
             # Keep the handoff available if setup is cancelled during replay.
-            await self.async_remember_transfers(pending[self.entry.entry_id])
+            reports, failures = pending[self.entry.entry_id]
+            for ident, outcome in failures.items():
+                job = self.jobs.get(ident)
+                if job and job["state"] not in {"expired", "ready", "failed"}:
+                    job.update(state="failed", outcome=outcome)
+                    self._dirty = True
+            await self.async_remember_transfers(reports)
             del pending[self.entry.entry_id]
 
     def _manager(self) -> AiArtManager:
@@ -113,31 +119,44 @@ class VoiceJobs:
             async with self._write_lock:
                 for task in self.tasks.values():
                     task.cancel()
-            try:
-                await self._flush_changes()
-            except (HomeAssistantError, OSError):
-                # Raising here makes HA mark the entry permanently failed to
-                # unload. Pass only transfer facts to the next instance.
+            await self._flush_changes()
+            if self._dirty:
+                # Never block unload or hand off recordings and transcripts.
                 pending = self.hass.data[DOMAIN].setdefault(DATA_PENDING_TRANSFERS, {})
-                pending[self.entry.entry_id] = [
+                reports = [
                     {"job_id": ident, **job["transfer"]}
                     for ident, job in self.jobs.items() if "transfer" in job
                 ]
-                _LOGGER.warning("Voice transfer history is only in memory until storage recovers")
+                failures = {
+                    ident: job["outcome"] for ident, job in self.jobs.items()
+                    if job["state"] == "failed" and "outcome" in job
+                }
+                pending[self.entry.entry_id] = reports, failures
 
-    async def _save(self) -> None:
+    async def _save(self, ident: str | None = None, **changes: object) -> None:
         # Store logs write errors and returns normally. Verify each journal
         # boundary before relying on it to suppress a repeated provider call.
         async with self._write_lock:
-            snapshot = {ident: dict(job) for ident, job in self.jobs.items()}
+            snapshot = {key: dict(job) for key, job in self.jobs.items()}
+            if ident is not None:
+                snapshot.setdefault(ident, {}).update(changes)
             await self.store.async_save(snapshot)
             if await self.store.async_load() != snapshot:
                 raise HomeAssistantError("Could not persist the voice journal")
+            if ident is not None:
+                # Publish the dispatch only after verification. A poll may
+                # have added a transfer report while the write was in flight.
+                self.jobs.setdefault(ident, {}).update(changes)
 
     async def _flush_changes(self) -> None:
+        """Retry maintenance writes without blocking setup or saved results."""
         if self._dirty:
-            await self._save()
-            self._dirty = False
+            try:
+                await self._save()
+            except (HomeAssistantError, OSError):
+                _LOGGER.warning("Voice history changes are only in memory until storage recovers")
+            else:
+                self._dirty = False
 
     async def async_remember_transfers(self, reports: list[dict[str, Any]]) -> None:
         """Keep the outcome with the voice request when it leaves the eight-job snapshot."""
@@ -160,10 +179,7 @@ class VoiceJobs:
                 if transfer != previous:
                     job["transfer"] = transfer
                     self._dirty = True
-            try:
-                await self._flush_changes()
-            except (HomeAssistantError, OSError):
-                _LOGGER.warning("Could not save voice transfer history, retrying on the next poll")
+            await self._flush_changes()
 
     async def _cleanup(self) -> None:
         now = time.time()
@@ -171,10 +187,19 @@ class VoiceJobs:
             if ident in self.tasks:
                 continue
             if job["created"] < now - 86400 and job["state"] != "expired":
-                await self.hass.async_add_executor_job((self.directory / f"{ident}.bin").unlink, True)
                 # Keep a small replay tombstone longer than companion tickets.
-                self.jobs[ident] = {"created": job["created"], "state": "expired",
-                                    "hash": job["hash"], "orientation": job["orientation"]}
+                job = self.jobs[ident] = {
+                    "created": job["created"], "state": "expired", "delete_pending": True,
+                    "hash": job["hash"], "orientation": job["orientation"],
+                }
+                self._dirty = True
+            if job.get("delete_pending"):
+                try:
+                    await self.hass.async_add_executor_job((self.directory / f"{ident}.bin").unlink, True)
+                except OSError:
+                    _LOGGER.warning("Could not delete expired voice result, retrying at next cleanup")
+                    continue
+                del job["delete_pending"]
                 self._dirty = True
             if job["created"] < now - 8 * 86400:
                 del self.jobs[ident]
@@ -197,12 +222,13 @@ class VoiceJobs:
                 if self.tasks or (job is None and len(self.jobs) >= MAX_VOICE_JOBS):
                     raise HomeAssistantError("Voice capacity reached")
                 if job is None:
-                    job = {"created": time.time(), "state": "accepted", "hash": digest,
-                           "orientation": orientation}
-                    self.jobs[ident] = job
-                    await self._save()
+                    await self._save(ident, created=time.time(), state="accepted",
+                                     hash=digest, orientation=orientation)
+                    job = self.jobs[ident]
                 if job["state"] == "expired":
                     raise HomeAssistantError("Voice job expired")
+                if job.get("outcome") == "failed" and not job.get("library_image"):
+                    raise HomeAssistantError("Voice request already failed")
                 if job["state"] == "accepted" and "transfer" in job:
                     # The companion ended the job after the last durable HA write.
                     raise HomeAssistantError("Voice job is no longer active")
@@ -212,14 +238,14 @@ class VoiceJobs:
                         await controller.async_invalidate()
                     # Recorded first: a repeat of this job gets the "may have
                     # finished" card instead of a second Fraimic request.
-                    job.update(state="forwarded", mode="fraimic")
-                    await self._save()
+                    await self._save(ident, state="forwarded", mode="fraimic")
                     raise ForwardToFraimic
                 task = self.entry.async_create_background_task(
                     self.hass, self._run(ident, pcm), f"fraimic-voice-{ident}"
                 )
-                self.tasks[ident] = task
-                task.add_done_callback(lambda _: self.tasks.pop(ident, None))
+                if not task.done():  # An eager task may have returned a frozen result already.
+                    self.tasks[ident] = task
+                    task.add_done_callback(lambda _: self.tasks.pop(ident, None))
         return await asyncio.shield(task)
 
     async def _run(self, ident: str, pcm: bytes) -> bytes:
@@ -260,19 +286,16 @@ class VoiceJobs:
                     image_id = self._voice().image
                     library.get(image_id)
                 else:
-                    job["state"] = "transcribing"
-                    await self._save()
+                    await self._save(ident, state="transcribing")
                     text = await self._transcribe(pcm)
                     job["transcript"] = text
                     mode = job["mode"] = self._voice().mode
                     if mode == "art":
-                        job["state"] = "generating"
-                        await self._save()
+                        await self._save(ident, state="generating")
                         original, metadata = await self._generate(ident, text, job["orientation"])
                         image_id = await self._add_original(ident, original, metadata)
                     elif mode == "assist":
-                        job["state"] = "command"
-                        await self._save()
+                        await self._save(ident, state="command")
                         result = await self._command(text)
                         image_id = await self._save_card(ident, result)
                     else:
@@ -304,9 +327,14 @@ class VoiceJobs:
         except asyncio.CancelledError:
             raise
         except Exception as err:
-            job["outcome"] = "uncertain" if job["state"] in {"generating", "command"} else "failed"
-            job["state"] = "failed"
-            await self._save()
+            async with self.lock:
+                # Failure to save the recovery card cannot settle an earlier timeout.
+                uncertain = job.get("outcome") == "uncertain" or job["state"] in {
+                    "generating", "command", "forwarded",
+                }
+                job.update(state="failed", outcome="uncertain" if uncertain else "failed")
+                self._dirty = True
+                await self._flush_changes()
             raise HomeAssistantError("Voice request failed; no automatic retry") from err
         finally:
             if scheduler is not None:

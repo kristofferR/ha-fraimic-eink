@@ -249,6 +249,10 @@ must preserve this directory.
 - Voice processing has a 480-second listener budget and 450-second HA budget,
   below the stock ten-minute wait. A disconnected finalize waiter does not cancel
   its provider task. HA unload cancels owned work; its journal prevents replay.
+- HA verifies a journal write before starting transcription, generating art,
+  running an Assist command or telling the companion to forward a recording.
+  If that write fails, the call does not start. A failed forwarding write
+  leaves the recording eligible for same-ID recovery while the job is active.
 - An uncertain provider or command outcome is never invoked again for the same
   job ID. A later reconciliation can reuse a saved creation or return an uncertainty
   card. A failed initial request gets a short final error with no image URL, which
@@ -268,10 +272,12 @@ must preserve this directory.
 - HA frozen voice results retain for 24 hours, with replay tombstones for eight
   days (maximum 512 records per frame). A full history blocks new jobs but
   still allows retrieval of an existing result. Cleanup runs on setup and
-  new requests. HA saves the private journal atomically and reads it back
-  to check the write. Failed cleanup or transfer-history changes remain
-  pending for the next poll or cleanup. Reload waits for pending writes.
-  If storage still fails during reload, HA passes unsaved transfer outcomes
+  new requests. A failed cleanup write does not block frame setup or retrieval
+  of unexpired results. Expired results stay inaccessible even if deleting
+  the file has to wait until the next cleanup. HA saves the private journal
+  atomically and reads it back to check the write. Pending history changes
+  are retried on the next poll or cleanup. Reload waits for pending writes.
+  If storage still fails during reload, HA passes unsaved failure and transfer outcomes
   to the new entry in memory, including across setup retries when the
   companion is offline. A full HA restart before storage recovers
   can lose those unsaved observations.

@@ -453,7 +453,7 @@ class BackendVoiceView(HomeAssistantView):
             packed = await backend.voice.async_process(ident, bytes(audio), orientation)
         except ForwardToFraimic:
             return web.Response(status=202, headers={"X-Fraimic-Forward": "fraimic", "Cache-Control": "no-store"})
-        except (HomeAssistantError, ValueError, TimeoutError):
+        except (HomeAssistantError, ValueError, OSError):
             # Exception messages can contain transcript/provider URLs.
             return web.Response(status=503, text="voice_job_failed")
         return web.Response(body=packed, content_type="application/octet-stream",

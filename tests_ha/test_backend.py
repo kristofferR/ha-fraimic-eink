@@ -130,9 +130,53 @@ async def test_uncertain_generation_is_not_repeated_after_ha_restart(
         restarted = VoiceJobs(hass, entry)
         await restarted.async_setup()
         # A same-ID reconciliation gives a result card, never a second charge.
+        with patch.object(restarted, "_save_card", side_effect=OSError("disk full")), pytest.raises(HomeAssistantError):
+            await restarted.async_process(ident, audio, "portrait")
+        assert restarted.jobs[ident]["outcome"] == "uncertain"
         packed = await restarted.async_process(ident, audio, "portrait")
         assert len(packed) == 960_000
         generate.assert_awaited_once()
+
+
+@pytest.mark.parametrize("mode,stage", [
+    ("art", "transcribing"), ("art", "generating"), ("assist", "command"), ("fraimic", "forwarded"),
+])
+async def test_failed_voice_write_before_dispatch(
+    backend_entry: Any, mode: str, stage: str,
+) -> None:
+    entry, _ = backend_entry
+    jobs = entry.runtime_data.backend.voice
+    ident, audio = "b" * 32, audio_fixture()
+    write = jobs.store._async_write_data
+
+    async def fail_dispatch(data: dict) -> None:
+        if data["data"][ident]["state"] in {stage, "failed"}:
+            raise WriteError("disk full")
+        await write(data)
+
+    with (
+        patch.object(jobs, "_voice", return_value=VoiceSettings(mode=mode)),
+        patch.object(jobs, "_transcribe", return_value="A forest") as stt,
+        patch.object(jobs, "_generate") as generate,
+        patch.object(jobs, "_command") as command,
+    ):
+        with patch.object(jobs.store, "_async_write_data", fail_dispatch), pytest.raises(HomeAssistantError):
+            await jobs.async_process(ident, audio, "portrait")
+        await entry.runtime_data.backend.async_status()  # Storage recovered.
+        saved = (await jobs.store.async_load())[ident]
+        assert jobs.jobs[ident] == saved
+        if mode == "fraimic":
+            assert saved["state"] == "accepted"
+            with pytest.raises(ForwardToFraimic):
+                await jobs.async_process(ident, audio, "portrait")
+            assert (await jobs.store.async_load())[ident]["state"] == "forwarded"
+        else:
+            assert saved["state"] == saved["outcome"] == "failed"
+            with pytest.raises(HomeAssistantError, match="already failed"):
+                await jobs.async_process(ident, audio, "portrait")
+        assert stt.await_count == (1 if stage in {"generating", "command"} else 0)
+        generate.assert_not_awaited()
+        command.assert_not_awaited()
 
 
 async def test_voice_hold_prevents_queue_send_and_releases_on_failure(
@@ -326,15 +370,13 @@ async def test_voice_cleanup_expires_results_once_and_retires_tombstones(
     }
     await jobs._save()
     with patch.object(jobs, "_save", wraps=jobs._save) as save:
-        with (
-            patch.object(jobs.store, "_async_write_data", side_effect=WriteError("disk full")),
-            pytest.raises(HomeAssistantError, match="voice journal"),
-        ):
+        with patch.object(Path, "unlink", side_effect=PermissionError("read only")):
             await jobs._cleanup()
-        assert not await hass.async_add_executor_job(panel.exists)
+        assert await hass.async_add_executor_job(panel.exists)
         assert jobs.jobs[ident]["state"] == "expired"
         assert "transcript" not in jobs.jobs[ident]
-        await jobs._cleanup()  # Retry the failed journal write.
+        await jobs._cleanup()  # Retry the failed deletion.
+        assert not await hass.async_add_executor_job(panel.exists)
         await jobs._cleanup()
         assert save.await_count == 2
         assert (await jobs.store.async_load())[ident]["state"] == "expired"
@@ -342,6 +384,44 @@ async def test_voice_cleanup_expires_results_once_and_retires_tombstones(
         await jobs._cleanup()
         assert not jobs.jobs
         assert save.await_count == 3
+
+
+async def test_failed_voice_cleanup_allows_frame_setup_and_frozen_result(
+    hass: HomeAssistant, backend_entry: Any,
+) -> None:
+    entry, _ = backend_entry
+    jobs = entry.runtime_data.backend.voice
+    old, ready, audio = "a" * 32, "b" * 32, audio_fixture()
+    now = dt_util.utcnow().timestamp()
+    job = {"state": "ready", "hash": hashlib.sha256(audio).hexdigest(), "orientation": "portrait"}
+    jobs.jobs = {old: {**job, "created": now - 2 * 86400}, ready: {**job, "created": now}}
+    await hass.async_add_executor_job((jobs.directory / f"{ready}.bin").write_bytes, b"frozen")
+    await jobs._save()
+    write = Store._async_write_data
+
+    async def fail_voice_writes(store: Store, data: dict) -> None:
+        if store.key == jobs.store.key:
+            raise WriteError("disk full")
+        await write(store, data)
+
+    with (
+        patch.object(Store, "_async_write_data", fail_voice_writes),
+        patch("custom_components.fraimic.async_register_panel"),
+        patch("custom_components.fraimic._async_warm_catalogs"),
+        patch("custom_components.fraimic.async_start_sweep", return_value=lambda: None),
+        patch.object(VoiceJobs, "_transcribe") as stt,
+    ):
+        assert await hass.config_entries.async_reload(entry.entry_id)
+        backend = entry.runtime_data.backend
+        assert await backend.voice.async_process(ready, audio, "portrait") == b"frozen"
+        with pytest.raises(HomeAssistantError, match="expired"):
+            await backend.voice.async_process(old, audio, "portrait")
+        with pytest.raises(HomeAssistantError, match="voice journal"):
+            await backend.voice.async_process("c" * 32, audio, "portrait")
+        stt.assert_not_awaited()
+        assert (await backend.voice.store.async_load())[old]["state"] == "ready"
+    await backend.async_status()
+    assert (await backend.voice.store.async_load())[old]["state"] == "expired"
 
 
 async def test_failed_schedule_survives_restart_and_retries(hass: HomeAssistant, backend_entry: Any) -> None:
@@ -712,7 +792,10 @@ async def test_failed_forward_write_keeps_terminal_report_after_reload(
     write = store._async_write_data
 
     async def fail_after_acceptance(data: dict) -> None:
-        if data["data"][ident]["state"] != "accepted":
+        job = data["data"][ident]
+        if job["state"] != "accepted":
+            raise OSError("volume offline")
+        if "transfer" in job:
             raise WriteError("disk full")
         await write(data)
 
@@ -726,6 +809,7 @@ async def test_failed_forward_write_keeps_terminal_report_after_reload(
         url = "/api/fraimic/backend/voice"
         response = await bridge.post(url, headers=headers, data=audio_fixture())
         assert response.status == 503
+        assert await response.text() == "voice_job_failed"
         assert (await store.async_load())[ident]["state"] == "accepted"
         request.return_value = {"jobs": [{"job_id": ident, "state": "uncertain"}]}
         await backend.async_status()
