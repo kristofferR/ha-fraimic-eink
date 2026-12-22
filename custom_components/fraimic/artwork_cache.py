@@ -385,15 +385,13 @@ class ArtworkCache:
             if item_dir.is_dir()
         )
         for item_dir in item_dirs:
-            files = [path for path in item_dir.rglob("*") if path.is_file()]
-            stats = []
-            for path in files:
-                try:
-                    stats.append(path.stat())
-                except OSError:
-                    pass
+            try:
+                stats = [path.stat() for path in item_dir.rglob("*") if path.is_file()]
+            except OSError:
+                # A writer may have replaced a temporary file during the scan.
+                continue
             if not stats:
-                shutil.rmtree(item_dir, ignore_errors=True)
+                # A new directory may still be waiting for its first file.
                 continue
             accessed = max(stat.st_mtime for stat in stats)
             if policy.retention is not None and now - accessed > policy.retention:
