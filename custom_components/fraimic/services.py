@@ -1264,7 +1264,7 @@ async def async_render_and_upload(
                 # bypass low-battery protection. Decide under the upload lock.
                 trigger = TRIGGER_OVERLAY_RESTORE
             if backend is not None:
-                from .backend_errors import BackendBusy
+                from .backend_errors import BackendBusy, BackendOverlaySuperseded
                 from .power import SKIP_LOW_BATTERY
 
                 # Local pull delivery owns sleep and wake timing. Preserve the
@@ -1282,8 +1282,11 @@ async def async_render_and_upload(
                     try:
                         await backend.async_deliver(
                             bin_data, expires_at=snapshot_deadline, title=title,
-                            preview_png=preview_png, source=art_source,
+                            preview_png=preview_png, source=art_source, overlay_refresh=overlay_refresh,
                         )
+                    except BackendOverlaySuperseded:
+                        await overlay_controller.async_invalidate(upload_lock_held=True)
+                        reason = "overlay_superseded"
                     except BackendBusy as err:
                         if queue_if_asleep:
                             raise ServiceValidationError(

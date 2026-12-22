@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import io
 import wave
+from functools import partial
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, patch
@@ -19,6 +20,7 @@ from homeassistant.util import dt as dt_util
 from homeassistant.util.file import WriteError
 from PIL import Image
 from pytest_homeassistant_custom_component.common import MockConfigEntry
+from pytest_homeassistant_custom_component.test_util.aiohttp import AiohttpClientMocker
 
 from custom_components.fraimic.ai_art import VoiceSettings
 from custom_components.fraimic.backend_voice import (
@@ -30,7 +32,7 @@ from custom_components.fraimic.diagnostics import async_get_config_entry_diagnos
 from custom_components.fraimic.http_api import _frame_payload, _player_payload
 from custom_components.fraimic.library import get_library
 from custom_components.fraimic.local_backend import (
-    CONF_BACKEND_TOKEN, CONF_BACKEND_URL, CONF_VOICE_MODE, LocalBackend,
+    CONF_BACKEND_TOKEN, CONF_BACKEND_URL, CONF_VOICE_MODE, LocalBackend, async_bridge_request,
 )
 from custom_components.fraimic.services import async_render_and_upload
 
@@ -164,7 +166,63 @@ async def test_frozen_voice_retry_preserves_newer_artwork_and_overlays(
     assert not (await overlays._store.async_load())["base"]
 
 
-@pytest.mark.parametrize("handoff", ["before_retry", "during_render", "unchanged"])
+@pytest.mark.parametrize("mode", ["art", "fraimic"])
+async def test_first_voice_admission_preserves_intervening_art(
+    hass: HomeAssistant, backend_entry: Any, hass_client_no_auth: Any, mode: str,
+) -> None:
+    entry, _ = backend_entry
+    backend = entry.runtime_data.backend
+    assert (await async_render_and_upload(hass, entry, image_fixture()))["backend_queued"]
+    overlays = entry.runtime_data.temporary_overlays
+    await overlays.async_show([{"id": "note", "type": "text", "options": {"literal": "Lunch"}}], 1800)
+    preview, base = backend.preview, overlays.base
+    ident = "b" * 32
+    headers = {"Authorization": f"Bearer {entry.options[CONF_BACKEND_TOKEN]}",
+               "X-Fraimic-Job": ident, "X-Fraimic-Orientation": "portrait", "X-Fraimic-Newer-Art": "1"}
+    bridge = await hass_client_no_auth()
+    with (
+        patch.object(VoiceJobs, "_voice", return_value=VoiceSettings(mode=mode)),
+        patch.object(VoiceJobs, "_transcribe", return_value="A quiet forest"),
+        patch.object(VoiceJobs, "_generate", return_value=(image_fixture(), {})),
+    ):
+        reply = await bridge.post("/api/fraimic/backend/voice", headers=headers, data=audio_fixture())
+        assert reply.status == (202 if mode == "fraimic" else 200)
+        await reply.read()
+    assert (await backend.voice.store.async_load())[ident]["preserve_art"]
+    assert backend.preview is preview
+    assert base is not None and overlays.base is base and overlays.active
+
+
+@pytest.mark.parametrize("error", ["overlay_superseded", "other"])
+async def test_overlay_refresh_needs_explicit_transfer_evidence_without_a_poll(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker, backend_entry: Any, error: str,
+) -> None:
+    entry, request = backend_entry
+    backend = entry.runtime_data.backend
+    assert (await async_render_and_upload(hass, entry, image_fixture()))["backend_queued"]
+    overlays = entry.runtime_data.temporary_overlays
+    preview, digest = backend.preview, overlays.submitted_hash
+    backend.next_wake = int(dt_util.utcnow().timestamp() + 360)
+    request.side_effect = partial(async_bridge_request, hass, backend.url, backend.token)
+    aioclient_mock.post(f"{backend.url}/bridge/delivery", status=412, json={"error": error})
+    note = [{"id": "note", "type": "text", "options": {"literal": "Lunch"}}]
+    if error == "other":
+        with pytest.raises(BackendUnavailable):
+            await overlays.async_show(note, 1800)
+        assert overlays.base is not None and overlays.active
+        return
+    result = await overlays.async_show(note, 1800)
+    headers = aioclient_mock.mock_calls[-1][3]
+    assert headers["X-Fraimic-Overlay-Job"] == preview["job"]
+    assert headers["X-Fraimic-Overlay-Hash"] == digest
+    assert not result["backend_queued"] and result["skip_reason"] == "overlay_superseded"
+    assert backend.preview is preview and overlays.base is None
+    assert not overlays.holds_playback and not (await overlays._store.async_load())["base"]
+
+
+@pytest.mark.parametrize("handoff", [
+    "before_retry", "during_render", "unchanged", "legacy_older", "legacy_newer", "legacy_unknown",
+])
 async def test_rebuilding_a_saved_creation_respects_later_artwork(
     hass: HomeAssistant, backend_entry: Any, handoff: str,
 ) -> None:
@@ -183,6 +241,14 @@ async def test_rebuilding_a_saved_creation_respects_later_artwork(
         with patch.object(library, "async_render_for_entry", side_effect=asyncio.CancelledError):
             with pytest.raises(asyncio.CancelledError):
                 await backend.voice.async_process(ident, audio, "portrait")
+        if handoff.startswith("legacy_"):
+            job = backend.voice.jobs[ident]
+            job.pop("previous_job", None)
+            await backend.voice._save()
+            if handoff == "legacy_unknown":
+                backend.preview.pop("at")
+            else:
+                backend.preview["at"] = job["created"] + (-1 if handoff == "legacy_older" else 1)
         recovered = VoiceJobs(hass, entry)
         await recovered.async_setup()
         assert recovered.jobs[ident]["state"] == "rendering"
@@ -205,8 +271,10 @@ async def test_rebuilding_a_saved_creation_respects_later_artwork(
         assert len(packed) == 960_000 and recovered.jobs[ident]["state"] == "ready"
         stt.assert_awaited_once()
         generate.assert_awaited_once()
-        if handoff == "unchanged":
+        if handoff in {"unchanged", "legacy_older"}:
             assert backend.preview["job"] == ident
+        elif handoff.startswith("legacy_"):
+            assert backend.preview["job"] == "a" * 32
         else:
             assert backend.preview["job"] == backend.pending["id"]
             assert overlays.base is not None and overlays.active

@@ -426,7 +426,8 @@ class TemporaryOverlays:
                 overlay_refresh=True,
             )
             if (
-                not result.get("displayed")
+                self.base is not None
+                and not result.get("displayed")
                 and not result.get("cloud_queued")
                 and not result.get("backend_queued")
                 and not result.get("unchanged")

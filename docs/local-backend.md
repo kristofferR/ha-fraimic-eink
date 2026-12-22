@@ -304,10 +304,19 @@ must preserve this directory.
 - When HA accepts a recording, it remembers the current preview's job ID.
   A retry preserves a newer preview and its overlays, whether HA retrieves
   a frozen result, rebuilds a saved creation or authorizes forwarding.
-  If the companion serves the voice file after that picture, HA clears the
-  matching overlay base so a refresh cannot resubmit the old picture.
-  HA checks the artwork ID, content hash and both transfer times.
-  A picture still waiting for delivery keeps its overlays.
+  If the companion accepted artwork after the recording but before HA
+  first saw it, the companion sends `X-Fraimic-Newer-Art: 1`. This comparison
+  uses the companion clock alone and preserves the picture on a tie.
+  For older journals without a previous job ID, HA only replaces another
+  preview if its HA timestamp predates the recording's admission to HA.
+- When the companion serves a voice file after serving that picture, HA
+  clears the matching overlay base. Each overlay refresh sends the picture's
+  ID and content hash in `X-Fraimic-Overlay-Job` and `X-Fraimic-Overlay-Hash`.
+  The companion checks both transfer times before accepting a refresh,
+  even if HA hasn't polled yet. An HTTP 412 with `overlay_superseded` tells
+  HA to drop the stale overlays and let playback continue. A picture still
+  waiting for delivery keeps its overlays. Manual sends remain available.
+  Update both HA and the companion for these checks.
 - HA sends the preview ID in `X-Fraimic-Job` on `GET /bridge/state`. Alongside
   the eight recent jobs, the companion includes the requested job and the
   most recently served voice job for that frame if still retained and

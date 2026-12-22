@@ -25,7 +25,9 @@ from .const import (
     CONF_HEIGHT, CONF_ROTATION, CONF_WIDTH, DEFAULT_HEIGHT, DEFAULT_ROTATION,
     DEFAULT_WIDTH, DOMAIN,
 )
-from .backend_errors import BackendBusy, BackendExpired, BackendUnauthorized, BackendUnavailable
+from .backend_errors import (
+    BackendBusy, BackendExpired, BackendOverlaySuperseded, BackendUnauthorized, BackendUnavailable,
+)
 from .helpers import loaded_fraimic_entries
 from .image_convert import bin_to_png
 
@@ -75,6 +77,7 @@ async def async_bridge_request(
     hass: HomeAssistant, url: str, token: str, method: str, path: str, *,
     data: bytes | None = None, payload: dict[str, object] | None = None,
     job_id: str | None = None, expires_at: float | None = None,
+    overlay_base: tuple[str, str] | None = None,
 ) -> dict[str, Any]:
     """One authenticated companion bridge call with a bounded JSON reply."""
     headers = {"Authorization": f"Bearer {token}"}
@@ -82,6 +85,8 @@ async def async_bridge_request(
         headers["X-Fraimic-Job"] = job_id
     if expires_at is not None:
         headers["X-Fraimic-Expires"] = str(int(expires_at))
+    if overlay_base is not None:
+        headers["X-Fraimic-Overlay-Job"], headers["X-Fraimic-Overlay-Hash"] = overlay_base
     if data is not None:
         headers["Content-Type"] = "application/octet-stream"
     try:
@@ -95,7 +100,7 @@ async def async_bridge_request(
                 raise BackendBusy("The local backend is handling another delivery or voice request")
             if reply.status == 410:
                 raise BackendExpired("The previous local delivery has expired")
-            if reply.status != 200:
+            if reply.status not in (200, 412):
                 raise BackendUnavailable("The local backend rejected the request")
             raw = bytearray()
             async for chunk in reply.content.iter_chunked(4096):
@@ -105,6 +110,10 @@ async def async_bridge_request(
             result = json.loads(raw)
             if not isinstance(result, dict):
                 raise BackendUnavailable("The local backend returned invalid state")
+            if reply.status == 412:
+                if overlay_base is not None and result.get("error") == "overlay_superseded":
+                    raise BackendOverlaySuperseded("A voice transfer replaced this artwork")
+                raise BackendUnavailable("The local backend rejected the request")
             return result
     except (aiohttp.ClientError, TimeoutError, ValueError) as err:
         raise BackendUnavailable("The local backend is unavailable") from err
@@ -155,10 +164,11 @@ class LocalBackend:
 
     async def request(self, method: str, path: str, *, data: bytes | None = None,
                       payload: dict[str, object] | None = None,
-                      job_id: str | None = None, expires_at: float | None = None) -> dict[str, Any]:
+                      job_id: str | None = None, expires_at: float | None = None,
+                      overlay_base: tuple[str, str] | None = None) -> dict[str, Any]:
         return await async_bridge_request(
             self.hass, self.url, self.token, method, path, data=data,
-            payload=payload, job_id=job_id, expires_at=expires_at,
+            payload=payload, job_id=job_id, expires_at=expires_at, overlay_base=overlay_base,
         )
 
     async def async_status(self) -> dict[str, Any]:
@@ -310,8 +320,13 @@ class LocalBackend:
 
     async def async_deliver(self, packed: bytes, *, expires_at: float | None = None,
                             title: str | None = None, preview_png: bytes | None = None,
-                            source: dict[str, Any] | None = None) -> None:
+                            source: dict[str, Any] | None = None, overlay_refresh: bool = False) -> None:
         """Persist the request identity before an ambiguous HTTP exchange."""
+        overlay_base = None
+        if overlay_refresh and (base_id := (self.preview or {}).get("job")):
+            controller = self.entry.runtime_data.temporary_overlays
+            if controller is not None and controller.submitted_hash:
+                overlay_base = (base_id, controller.submitted_hash)
         digest = hashlib.sha256(packed).hexdigest()
         pending_expiry = self.pending.get("expires_at") if self.pending is not None else None
         if (self.pending is None or self.pending["hash"] != digest
@@ -323,14 +338,14 @@ class LocalBackend:
             await self._save()
         try:
             accepted = await self.request("POST", "/bridge/delivery", data=packed,
-                                          job_id=self.pending["id"], expires_at=expires_at)
+                                          job_id=self.pending["id"], expires_at=expires_at, overlay_base=overlay_base)
         except BackendExpired:
             # A definitive tombstone permits a new delivery of the same art.
             # Connection failures keep the old ID; they never enter this path.
             self.pending = {"id": uuid.uuid4().hex, "hash": digest}
             await self._save()
             accepted = await self.request("POST", "/bridge/delivery", data=packed,
-                                          job_id=self.pending["id"], expires_at=expires_at)
+                                          job_id=self.pending["id"], expires_at=expires_at, overlay_base=overlay_base)
         if "expires_at" in accepted:
             self.pending["expires_at"] = accepted["expires_at"]
         # The reply is one job; keep the cached state's shape until the next poll.
@@ -479,7 +494,9 @@ class BackendVoiceView(HomeAssistantView):
                     audio.extend(chunk)
                     if len(audio) > 2_128_192:
                         raise web.HTTPRequestEntityTooLarge(max_size=2_128_192, actual_size=len(audio))
-            packed = await backend.voice.async_process(ident, bytes(audio), orientation)
+            packed = await backend.voice.async_process(
+                ident, bytes(audio), orientation, newer_art=request.headers.get("X-Fraimic-Newer-Art") == "1",
+            )
         except ForwardToFraimic:
             return web.Response(status=202, headers={"X-Fraimic-Forward": "fraimic", "Cache-Control": "no-store"})
         except VoiceRecoveryPending:

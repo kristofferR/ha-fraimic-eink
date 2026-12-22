@@ -189,7 +189,7 @@ class Backend:
         for job in self.jobs.values():
             # Reconstruct supersession after a restart if an art save failed.
             if (job.kind == "art" and job.state == "ready" and job.offered_at is None
-                and any(v.device == job.device and v.created >= job.created for v in completed_voices)):
+                and any(v.device == job.device and v.created > job.created for v in completed_voices)):
                 self._mark_ended(job, "cancelled")
             elif job.expires <= now and job.state not in TERMINAL:
                 self._mark_ended(job, "expired")
@@ -446,7 +446,7 @@ class Backend:
                 # first offer. Failed voice work leaves that artwork available.
                 for art in self.jobs.values():
                     if (art.device == device.id and art.kind == "art" and art.state == "ready"
-                        and art.offered_at is None and art.created <= job.created):
+                        and art.offered_at is None and art.created < job.created):
                         await self._end_job(art, "cancelled")
         except asyncio.CancelledError:
             # Retain the same identity for reconciliation after listener restart.
@@ -476,6 +476,11 @@ class Backend:
         headers = {"Authorization": f"Bearer {device.bridge_token}",
                    "X-Fraimic-Job": job.id, "X-Fraimic-Orientation": job.orientation or "portrait",
                    "Content-Type": "audio/wav"}
+        # A retained recording may reach HA for the first time after this
+        # frame has accepted other art. Use the companion clock and keep art on ties.
+        if any(j.device == device.id and j.kind == "art" and j.created >= job.created
+               for j in self.jobs.values()):
+            headers["X-Fraimic-Newer-Art"] = "1"
 
         delays = iter(VOICE_RECOVERY_DELAYS)
         while True:
@@ -650,6 +655,18 @@ class Backend:
         digest = hashlib.sha256(data).hexdigest()
         async with self.lock:
             await self._expire()
+            # An overlay can race the HA poll that observes a late voice
+            # transfer. Check again at acceptance, before replacing any art.
+            base = self.jobs.get(request.headers.get("X-Fraimic-Overlay-Job", ""))
+            if base is not None:
+                if (base.device != device.id or base.kind != "art" or base.state == "transferring"
+                    or base.content_hash != request.headers.get("X-Fraimic-Overlay-Hash")):
+                    raise web.HTTPConflict(reason="overlay_base_changed")
+                if base.served_at is not None and any(
+                    j.device == device.id and j.kind == "voice" and j.served_at is not None
+                    and j.served_at > base.served_at for j in self.jobs.values()
+                ):
+                    raise web.HTTPPreconditionFailed(reason="overlay_superseded")
             existing = self.jobs.get(ident)
             if existing is not None:
                 if existing.device != device.id or existing.kind != "art" or existing.content_hash != digest:

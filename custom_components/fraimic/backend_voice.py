@@ -397,7 +397,9 @@ class VoiceJobs:
                 self._dirty = True
         await self._flush_changes()
 
-    async def async_process(self, ident: str, audio: bytes, orientation: str) -> bytes:
+    async def async_process(
+        self, ident: str, audio: bytes, orientation: str, *, newer_art: bool = False,
+    ) -> bytes:
         backend = self.entry.runtime_data.backend
         before = backend.preview if backend is not None else None
         pcm = await self.hass.async_add_executor_job(pcm_from_wav, audio)
@@ -441,7 +443,8 @@ class VoiceJobs:
                     job = self.jobs[ident] = {
                         "created": time.time(), "state": "accepted",
                         "hash": digest, "orientation": orientation,
-                        "previous_job": (before or {}).get("job"),
+                        "previous_job": None if newer_art else (before or {}).get("job"),
+                        "preserve_art": newer_art,
                     }
                     try:
                         await self._save(ident)
@@ -451,6 +454,9 @@ class VoiceJobs:
                         raise
                 if job["state"] == "expired":
                     raise HomeAssistantError("Voice job expired")
+                if self.ready and newer_art and not job.get("preserve_art"):
+                    job["preserve_art"] = True
+                    self._dirty = True
                 if job.get("outcome") == "failed" and not job.get("library_image"):
                     raise HomeAssistantError("Voice request already failed")
                 if job["state"] == "accepted" and "transfer" in job:
@@ -491,9 +497,14 @@ class VoiceJobs:
             backend = runtime.backend
             # The ID spans restarts. The object check also protects a fresh
             # handoff of the same image while this request was running.
-            if (self.closed or backend is None or backend.preview is not before
-                or (before or {}).get("job") not in (ident, job.get("previous_job"))):
+            if self.closed or backend is None or backend.preview is not before or job.get("preserve_art"):
                 return
+            if (before or {}).get("job") not in (ident, job.get("previous_job")):
+                # Before previous_job, HA timestamped both records on its own clock.
+                at = (before or {}).get("at")
+                if ("previous_job" in job or not isinstance(at, (int, float))
+                    or isinstance(at, bool) or not 0 < at < job["created"]):
+                    return
             if image_id is not None:
                 backend.set_preview(ident, preview, title="Voice request", source={"library_image": image_id})
             controller = runtime.temporary_overlays

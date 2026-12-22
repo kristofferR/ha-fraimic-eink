@@ -140,6 +140,42 @@ async def test_state_includes_late_voice_and_preview_outside_recent_jobs(service
     assert reports[art]["content_hash"] == backend.jobs[art].content_hash
 
 
+@pytest.mark.parametrize("art_served,voice_served", [(True, True), (True, False), (False, True)])
+async def test_overlay_refresh_checks_transfer_order_before_accepting_art(service, art_served, voice_served):
+    backend, client, now, _ = service
+    voice = await presign(client)
+    assert (await upload(client, voice)).status == 200
+    recording = backend.jobs[voice["key"]]
+    recording.orientation = "landscape"
+    if art_served:
+        now[0] += 1
+    art = "a" * 32
+    headers = {**AUTH, "X-Fraimic-Job": art}
+    assert (await client.post("/bridge/delivery", headers=headers, data=PANEL)).status == 200
+    base = backend.jobs[art]
+    if art_served:
+        assert await (await client.get(f"/panel/{base.asset_ticket}")).read() == PANEL
+    now[0] += DEVICE.settle + 1
+    assert (await finalize(client, voice)).status == 200
+    if not art_served:
+        # Equal timestamps give no evidence that the recording supersedes this art.
+        assert base.created == recording.created and base.state == "ready"
+    if voice_served:
+        assert await (await client.get(f"/panel/{recording.asset_ticket}")).read() == PANEL
+    now[0] += 181
+
+    # No status poll between the download and a refresh of the old picture.
+    update = {**AUTH, "X-Fraimic-Job": "b" * 32}
+    overlay = {**update, "X-Fraimic-Overlay-Job": art, "X-Fraimic-Overlay-Hash": base.content_hash}
+    reply = await client.post("/bridge/delivery", headers=overlay, data=PANEL)
+    if art_served and voice_served:
+        assert reply.status == 412 and (await reply.json())["error"] == "overlay_superseded"
+        assert "b" * 32 not in backend.jobs
+        assert (await client.post("/bridge/delivery", headers=update, data=PANEL)).status == 200
+    else:
+        assert reply.status == 200
+
+
 @pytest.mark.parametrize("field,value", [("device_key", "wrong"), ("user_id", "wrong"), ("user_id", None)])
 async def test_identity_is_bound_to_enrolled_user(service, field, value):
     _, client, _, _ = service
@@ -698,6 +734,7 @@ async def test_voice_recovery_requires_explicit_pause_and_keeps_original_expiry(
     async def voice(request):
         assert await request.read() == wav()
         calls.append(request.headers["X-Fraimic-Job"])
+        assert request.headers.get("X-Fraimic-Newer-Art") == (None if paused else "1")
         if not paused or (result == "recovered" and len(calls) > 1):
             return web.Response(body=PANEL)
         if result == "unmarked":
