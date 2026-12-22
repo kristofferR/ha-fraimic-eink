@@ -489,9 +489,15 @@ class VoiceJobs:
             async with asyncio.timeout(450):
                 if job["state"] == "ready":
                     packed = await self.hass.async_add_executor_job(panel.read_bytes)
-                    controller = self.entry.runtime_data.temporary_overlays
-                    if controller is not None:
-                        await controller.async_invalidate()
+                    # A retry can arrive after the companion accepted newer art.
+                    # Check the latest handoff under the same lock as artwork sends.
+                    runtime = self.entry.runtime_data
+                    async with runtime.upload_lock:
+                        backend = runtime.backend
+                        controller = runtime.temporary_overlays
+                        if (controller is not None and controller.base is not None
+                            and backend is not None and (backend.preview or {}).get("job") == ident):
+                            await controller.async_invalidate(upload_lock_held=True)
                     return packed
                 library = get_library(self.hass)
                 if library is None:

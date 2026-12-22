@@ -250,6 +250,9 @@ must preserve this directory.
   2,128,192 bytes and 66 seconds. The companion checks panel size and palette.
 - Audio tickets expire ten minutes after presign. The companion clears audio
   on success, failure, cancellation or expiry. Cleanup runs every 30 seconds.
+  The companion drops expired payloads from memory before writing to disk.
+  Each cleanup pass allows six seconds for all writes together. If storage
+  stalls, finalize still returns HTTP 410 and cleanup retries the writes.
   A storage outage can delay deletion on disk without extending the ticket.
   The journal uses SQLite secure deletion. Filesystem
   snapshots/backups may still retain historical blocks; exclude recordings from
@@ -298,6 +301,12 @@ must preserve this directory.
   (`capacity_exceeded`) and keeps the recording until the same deadline.
   [Stock firmware does not retry finalize](firmware/voice.md#finalize-http-status-framing-and-failure-ordering).
   Update both HA and the companion for this behavior.
+- Retrieving a saved voice result leaves newer artwork and its temporary
+  overlays intact. If the companion later reports serving the voice file
+  after that picture, HA clears the retained overlay base so a refresh
+  cannot resubmit the old picture. HA checks the artwork ID, content hash
+  and both transfer times. A picture still waiting for delivery keeps its
+  overlays.
 - An uncertain provider or command outcome is never invoked again for the same
   job ID. A later reconciliation can reuse a saved creation or return an uncertainty
   card. A failed initial request gets a short final error with no image URL, which

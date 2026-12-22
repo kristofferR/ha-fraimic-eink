@@ -172,9 +172,11 @@ class LocalBackend:
                 await self.async_schedule(deadline)
             self.status = await self.request("GET", "/bridge/state")
             if self.voice is not None:
+                if not self.voice.closed:
+                    self.voice.remember_transfers(self.status.get("jobs") or [])
+                    await self._async_retire_replaced_overlays()
                 if self.voice.closed:
                     raise BackendUnavailable("Local backend unloaded during poll")
-                self.voice.remember_transfers(self.status.get("jobs") or [])
             self.online = True
         except BackendUnavailable:
             self.online = False
@@ -185,6 +187,32 @@ class LocalBackend:
                 self._changed()
         self.entry.runtime_data.coordinator.async_backend_contact(self.status.get("device", {}))
         return self.status
+
+    async def _async_retire_replaced_overlays(self) -> None:
+        """A late voice download can follow a newer artwork handoff."""
+        runtime = self.entry.runtime_data
+        controller = runtime.temporary_overlays
+        preview, status = self.preview, self.status
+        if controller is None or not controller.submitted_hash or preview is None:
+            return
+        # Both times must come from the companion. An unserved picture can
+        # still be queued for the next poll, with its overlays intact.
+        jobs = status.get("jobs") or []
+        art = next((j for j in jobs if j.get("kind") == "art"
+                    and j.get("job_id") == preview.get("job")), None)
+        if (not art or art.get("state") == "transferring"
+            or art.get("content_hash") != controller.submitted_hash):
+            return
+        served = art.get("served_at")
+        if not isinstance(served, (float, int)) or not any(
+            job.get("kind") == "voice" and isinstance(job.get("served_at"), (float, int))
+            and job["served_at"] > served for job in jobs
+        ):
+            return
+        async with runtime.upload_lock:
+            if (self.preview is preview and self.status is status and self.voice is not None
+                and not self.voice.closed and controller.submitted_hash == art.get("content_hash")):
+                await controller.async_invalidate(upload_lock_held=True)
 
     def _changed(self) -> None:
         """Entities and the panel read backend state directly; nudge them."""

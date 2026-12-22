@@ -8,6 +8,7 @@ import hmac
 import json
 import logging
 import secrets
+import sqlite3
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import replace
@@ -184,21 +185,34 @@ class Backend:
         now = self.clock()
         completed_voices = [j for j in self.jobs.values()
                             if j.kind == "voice" and j.content_hash and j.state != "uncertain"]
-        for job in list(self.jobs.values()):
+        pending, stale = [], []
+        for job in self.jobs.values():
             # Reconstruct supersession after a restart if an art save failed.
             if (job.kind == "art" and job.state == "ready" and job.offered_at is None
                 and any(v.device == job.device and v.created >= job.created for v in completed_voices)):
-                await self._end_job(job, "cancelled")
-            elif job.id in self._pending_saves:
-                await self._save_outcome(job)
-            if job.expires <= now and job.state not in TERMINAL:
-                job.state = "expired"
-                job.audio = job.asset = b""
-                await self._save(job)
+                self._mark_ended(job, "cancelled")
+            elif job.expires <= now and job.state not in TERMINAL:
+                self._mark_ended(job, "expired")
             if job.state in TERMINAL and job.expires + 86400 <= now:
-                await self.writer.write(partial(self.store.delete, job.id))
-                del self.jobs[job.id]
-                self._pending_saves.discard(job.id)
+                stale.append(job.id)
+            elif job.id in self._pending_saves:
+                pending.append(job)
+
+        # Stop serving every expired ticket before storage can stall. One
+        # deadline covers the sweep, including retries and tombstone removal.
+        if not pending and not stale:
+            return
+        try:
+            async with asyncio.timeout(TRANSFER_TIMEOUT):
+                for job in pending:
+                    await self._save_outcome(job)
+                for ident in stale:
+                    await self.writer.write(partial(self.store.delete, ident))
+                    del self.jobs[ident]
+                    self._pending_saves.discard(ident)
+        except (OSError, sqlite3.Error) as error:
+            _LOGGER.warning("Job cleanup interrupted (%s); retrying on the next tick",
+                            type(error).__name__)
 
     async def _save_outcome(self, job: Job, *, deadline: float | None = None) -> None:
         """Retry the latest state, including rollbacks that still own a panel."""
@@ -209,9 +223,13 @@ class Backend:
             _LOGGER.error("Job outcome could not be saved (%s); retrying on the next tick",
                           type(error).__name__)
 
+    def _mark_ended(self, job: Job, state: str) -> None:
+        job.state, job.audio, job.asset = state, b"", b""
+        self._pending_saves.add(job.id)
+
     async def _end_job(self, job: Job, state: str) -> None:
         """Stop serving the job immediately, retrying failed writes on cleanup."""
-        job.state, job.audio, job.asset = state, b"", b""
+        self._mark_ended(job, state)
         await self._save_outcome(job)
 
     def _capacity(self, reserved: int, *, recording_for: str | None = None,

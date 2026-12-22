@@ -115,6 +115,54 @@ async def test_voice_creates_one_original_and_freezes_result_across_restart(
         assert not entry.runtime_data.scheduler.external_upload_active
 
 
+async def test_frozen_voice_retry_preserves_newer_artwork_and_overlays(
+    hass: HomeAssistant, backend_entry: Any,
+) -> None:
+    entry, request = backend_entry
+    backend = entry.runtime_data.backend
+    voice = backend.voice
+    ident, audio = "b" * 32, audio_fixture()
+    voice.jobs[ident] = {
+        "state": "ready", "created": dt_util.utcnow().timestamp(),
+        "hash": hashlib.sha256(audio).hexdigest(), "orientation": "portrait",
+    }
+    await hass.async_add_executor_job((voice.directory / f"{ident}.bin").write_bytes, b"frozen")
+    await voice._save()
+    backend.set_preview(ident, None, title="Voice request")
+
+    # A restarted companion can accept other artwork before the matching finalize.
+    assert (await async_render_and_upload(hass, entry, image_fixture()))["backend_queued"]
+    overlays = entry.runtime_data.temporary_overlays
+    await overlays.async_show([{"id": "note", "type": "text", "options": {"literal": "Lunch"}}], 1800)
+    base, preview = overlays.base, backend.preview
+    assert base is not None and overlays.active and preview["job"] != ident
+    saved = await overlays._store.async_load()
+    assert await voice.async_process(ident, audio, "portrait") == b"frozen"
+    assert overlays.base is base and overlays.active
+    assert await overlays._store.async_load() == saved
+    assert backend.preview == preview
+
+    art = {"job_id": preview["job"], "kind": "art", "state": "served",
+           "content_hash": overlays.submitted_hash, "served_at": 20}
+    report = {"job_id": ident, "kind": "voice", "state": "served", "served_at": 30}
+    for picture, result in (
+        (art, {**report, "state": "ready", "served_at": None}),
+        (art, {**report, "served_at": 10}),
+        ({**art, "state": "ready", "served_at": None}, report),
+        ({**art, "job_id": "c" * 32}, report),
+        ({**art, "content_hash": "other"}, report),
+    ):
+        request.return_value = {"jobs": [result, picture]}
+        await backend.async_status()
+        assert overlays.base is base and overlays.active
+
+    # Only a later completed transfer can retire this picture's overlay base.
+    request.return_value = {"jobs": [report, art]}
+    await backend.async_status()
+    assert overlays.base is None and not overlays.active
+    assert not (await overlays._store.async_load())["base"]
+
+
 async def test_uncertain_generation_is_not_repeated_after_ha_restart(
     hass: HomeAssistant, backend_entry: Any,
 ) -> None:

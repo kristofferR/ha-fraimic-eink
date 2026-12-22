@@ -147,6 +147,43 @@ async def test_expiry_cancellation_cleanup_and_busy_release(service):
     await presign(client)
 
 
+async def test_expiry_keeps_ticket_gone_when_journal_stalls(service, monkeypatch):
+    backend, frame, now, calls = service
+    art = "e" * 32
+    headers = {**AUTH, "X-Fraimic-Job": art, "X-Fraimic-Expires": str(int(now[0] + 600))}
+    assert (await frame.post("/bridge/delivery", headers=headers, data=PANEL)).status == 200
+    signed = await presign(frame)
+    assert (await upload(frame, signed)).status == 200
+    ident = signed["key"]
+    now[0] = backend.jobs[ident].expires
+    save = backend.store.save
+    release = threading.Event()
+    cleared = threading.Event()
+
+    def stall(record):
+        # Both payloads must be released before the first write starts.
+        if all(not job.audio and not job.asset for job in backend.jobs.values()):
+            cleared.set()
+        assert release.wait(5)
+        save(record)
+
+    with monkeypatch.context() as patch:
+        patch.setattr("fraimic_backend.server.TRANSFER_TIMEOUT", 0.05)
+        patch.setattr(backend.store, "save", stall)
+        try:
+            reply = await asyncio.wait_for(finalize(frame, signed), 1)
+            assert reply.status == 410 and (await reply.json())["error"] == "expired"
+            assert cleared.is_set() and not calls and backend._pending_saves == {art, ident}
+            assert all(job.state == "expired" for job in backend.jobs.values())
+        finally:
+            release.set()
+    await backend._expire()
+    assert not backend._pending_saves
+    persisted = (await asyncio.to_thread(backend.store.load))[0]
+    assert persisted.keys() == {art, ident}
+    assert all(job.state == "expired" and not job.audio and not job.asset for job in persisted.values())
+
+
 async def test_wake_and_settings_preserved_on_idle_and_ready_polls(service):
     backend, client, now, _ = service
     backend.devices[DEVICE.id] = replace(DEVICE, settings={
