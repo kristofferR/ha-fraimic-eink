@@ -251,6 +251,10 @@ must preserve this directory.
 - Voice processing has a 480-second listener budget and 450-second HA budget,
   below the stock ten-minute wait. A disconnected finalize waiter does not cancel
   its provider task. HA unload cancels owned work; its journal prevents replay.
+  In Fraimic voice mode the companion checks for cancellation and expiry
+  before requesting an upload URL, uploading audio, asking for the artwork
+  and downloading the finished panel. Cancellation stops the next request.
+  A request already sent to Fraimic may still finish.
 - HA verifies a journal write before starting transcription, generating art,
   running an Assist command or telling the companion to forward a recording.
   If storage fails, HA is stopping or the companion reports that the request
@@ -271,15 +275,20 @@ must preserve this directory.
   to start transcription, it can accept that same recording again.
   The ID, audio and orientation must match. After a committed failure a new
   request needs a new recording.
-- During journal recovery, HA can recognize an unfinished request by the
-  same ID, recording and orientation. Only an HTTP 409 with
+- During journal recovery, HA pauses unfinished requests and uploads it
+  has yet to see. This includes a recording saved by the companion just
+  before it restarted. HA rejects a changed recording or orientation for
+  a known ID. Only an HTTP 409 with
   `X-Fraimic-Voice: recovering` tells the companion to wait. It resubmits
   to HA after delays of 1, 2, 4 and 8 seconds within the existing finalize
   budget. HA must reopen the journal before authorizing any work. A timeout
   or an ordinary error never triggers these retries.
   If recovery still needs more time, finalize returns an error to the frame.
-  The companion keeps the upload for a matching finalize until the original
-  ten-minute deadline. [Stock firmware does not retry finalize](firmware/voice.md#finalize-http-status-framing-and-failure-ordering).
+  The companion releases the frame for other artwork and recordings. It
+  keeps the upload for a matching finalize until the original ten-minute
+  deadline. A matching finalize returns HTTP 409 if another recording,
+  artwork offer, download or render guard holds the frame.
+  [Stock firmware does not retry finalize](firmware/voice.md#finalize-http-status-framing-and-failure-ordering).
   Update both HA and the companion for this behavior.
 - An uncertain provider or command outcome is never invoked again for the same
   job ID. A later reconciliation can reuse a saved creation or return an uncertainty

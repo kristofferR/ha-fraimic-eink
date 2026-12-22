@@ -139,9 +139,13 @@ class Job:
             self.state = "ready"
 
     def busy(self, now: float) -> bool:
+        # Finalize binds the orientation. An upload retained after that point
+        # has no worker and must reacquire the frame before it can resume.
         return self.busy_until > now or (
-            self.kind == "voice" and self.state in {"uploading", "uploaded", "processing"}
-            and self.expires > now
+            self.kind == "voice" and self.expires > now and (
+                self.state in {"uploading", "processing"}
+                or (self.state == "uploaded" and self.orientation is None)
+            )
         )
 
     def status(self) -> dict[str, object]:

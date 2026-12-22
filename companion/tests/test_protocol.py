@@ -619,6 +619,7 @@ async def test_companion_calls_narrow_ha_bridge_with_original_audio(tmp_path):
 @pytest.mark.parametrize("result", ["recovered", "paused", "refused", "unmarked"])
 async def test_voice_recovery_requires_explicit_pause_and_keeps_original_expiry(tmp_path, monkeypatch, result):
     calls = []
+    now = [1_800_000_000.0]
     paused = True
 
     async def voice(request):
@@ -637,8 +638,8 @@ async def test_voice_recovery_requires_explicit_pause_and_keeps_original_expiry(
     async with TestServer(ha) as server:
         device = replace(DEVICE, ha_url=str(server.make_url("/")))
         path = tmp_path / "voice.sqlite3"
-        backend = Backend([device], "https://frame.example", path)
-        async with TestClient(TestServer(create_app(backend))) as frame:
+        backend = Backend([device], "https://frame.example", path, clock=lambda: now[0])
+        async with TestClient(TestServer(create_app(backend, include_bridge=True))) as frame:
             signed = await presign(frame)
             assert (await upload(frame, signed)).status == 200
             ident = signed["key"]
@@ -661,9 +662,22 @@ async def test_voice_recovery_requires_explicit_pause_and_keeps_original_expiry(
             assert saved.state == "uploaded"
             assert saved.expires == expires
             assert saved.audio == wav()
+            assert not (await (await frame.get("/bridge/state", headers=AUTH)).json())["busy"]
+            now[0] += 1
+            art = {**AUTH, "X-Fraimic-Job": "c" * 32}
+            assert (await frame.post("/bridge/delivery", headers=art, data=PANEL)).status == 200
+            poll = await (await frame.get("/api/v1/upload/check/" + DEVICE.device_key)).json()
+            assert poll["has_new_upload"]
+            assert (await finalize(frame, signed)).status == 409
+            assert calls == [ident, ident]
         paused = False
-        restarted = Backend([device], "https://frame.example", path)
-        async with TestClient(TestServer(create_app(restarted))) as frame:
+        restarted = Backend([device], "https://frame.example", path, clock=lambda: now[0])
+        async with TestClient(TestServer(create_app(restarted, include_bridge=True))) as frame:
+            assert (await finalize(frame, signed)).status == 409
+            now[0] += 181
+            fresh = await presign(frame)
+            assert (await finalize(frame, signed)).status == 409
+            assert (await frame.post("/bridge/cancel", headers=AUTH, json={"job_id": fresh["key"]})).status == 200
             assert (await finalize(frame, signed, orientation="portrait")).status == 409
             with patch.object(restarted.store, "save", side_effect=OSError("Storage unavailable")):
                 assert (await finalize(frame, signed)).status == 503
@@ -717,8 +731,12 @@ async def test_abandoned_ready_voice_releases_window_but_late_fetch_waits(servic
     assert (await client.get(path)).status == 409
 
 
-async def test_fraimic_voice_mode_forwards_only_the_recording(tmp_path):
+@pytest.mark.parametrize(("stop_after", "end"), [
+    (None, None), (1, "cancelled"), (2, "cancelled"), (3, "cancelled"), (2, "expired"),
+])
+async def test_fraimic_voice_mode_forwards_only_the_recording(tmp_path, stop_after, end):
     vendor_calls = []
+    now = [1_800_000_000.0]
 
     async def ha_voice(request):
         await request.read()
@@ -726,6 +744,12 @@ async def test_fraimic_voice_mode_forwards_only_the_recording(tmp_path):
 
     async def vendor(request):
         vendor_calls.append((request.method, request.path))
+        if len(vendor_calls) == stop_after:
+            ident = signed["key"]
+            if end == "expired":
+                now[0] = backend.jobs[ident].expires
+            else:
+                assert (await frame.post("/bridge/cancel", headers=AUTH, json={"job_id": ident})).status == 200
         if request.path == "/api/v1/upload/audio/presign":
             assert await request.json() == IDENTITY
             return web.json_response({"success": True, "url": str(request.url.with_path("/s3")),
@@ -750,13 +774,19 @@ async def test_fraimic_voice_mode_forwards_only_the_recording(tmp_path):
     async with TestServer(ha) as ha_server, TestServer(fraimic) as vendor_server:
         device = replace(DEVICE, ha_url=str(ha_server.make_url("/")))
         backend = Backend([device], "https://frame.example", tmp_path / "state.sqlite3",
-                          vendor_url=str(vendor_server.make_url("/")))
+                          vendor_url=str(vendor_server.make_url("/")), clock=lambda: now[0])
         poll_path = f"/api/v1/upload/check/{DEVICE.device_key}?current_version=0.0.1"
-        async with TestClient(TestServer(create_app(backend))) as frame:
+        async with TestClient(TestServer(create_app(backend, include_bridge=True))) as frame:
             assert (await (await frame.get(poll_path)).json())["firmware"] is None
             signed = await presign(frame)
             assert (await upload(frame, signed)).status == 200
             reply = await finalize(frame, signed)
+            if stop_after is not None:
+                assert reply.status == 503
+                job = backend.jobs[signed["key"]]
+                assert job.state == end and not job.audio
+                assert len(vendor_calls) == stop_after
+                return
             assert reply.status == 200
             body = await reply.json()
             assert set(body) == {"status", "presigned_url"}

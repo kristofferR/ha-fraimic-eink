@@ -932,20 +932,24 @@ async def test_stalled_voice_write_defers_only_voice_during_reload(
         assert saved[other]["transfer"]["state"] == "failed"
 
 
-async def test_only_matching_pending_recording_gets_recovery_signal(
+@pytest.mark.parametrize("already_seen", [False, True])
+async def test_voice_recovery_pauses_before_or_after_admission(
     hass: HomeAssistant, backend_entry: Any, hass_client_no_auth: Any,
+    already_seen: bool,
 ) -> None:
     entry, _ = backend_entry
     voice = entry.runtime_data.backend.voice
     client = await hass_client_no_auth()
-    ident, audio = "a" * 32, audio_fixture()
-    voice.jobs[ident] = {
+    known, audio = "a" * 32, audio_fixture()
+    voice.jobs[known] = {
         "state": "accepted", "created": dt_util.utcnow().timestamp(),
         "hash": hashlib.sha256(audio).hexdigest(), "orientation": "portrait",
     }
+    voice.jobs["c" * 32] = {**voice.jobs[known], "state": "failed"}
+    voice.jobs["d" * 32] = {**voice.jobs[known], "transfer": {"state": "cancelled"}}
     await voice._save()
     headers = {"Authorization": f"Bearer {entry.options[CONF_BACKEND_TOKEN]}",
-               "X-Fraimic-Job": ident, "X-Fraimic-Orientation": "portrait"}
+               "X-Fraimic-Job": known, "X-Fraimic-Orientation": "portrait"}
     url = "/api/fraimic/backend/voice"
     with (
         patch("custom_components.fraimic.backend_voice.SHUTDOWN_TIMEOUT", 0.01),
@@ -960,13 +964,17 @@ async def test_only_matching_pending_recording_gets_recovery_signal(
             replacement = entry.runtime_data.backend.voice
             assert not replacement.ready
             for changed, data in (
-                ({"X-Fraimic-Job": "b" * 32}, audio),
+                ({"X-Fraimic-Job": "c" * 32}, audio),
+                ({"X-Fraimic-Job": "d" * 32}, audio),
                 ({"X-Fraimic-Orientation": "landscape"}, audio),
                 ({}, audio[:-1] + b"1"),
             ):
                 refused = await client.post(url, headers={**headers, **changed}, data=data)
                 assert refused.status == 503
                 assert "X-Fraimic-Voice" not in refused.headers
+            # The companion may have restarted just before its first POST to HA.
+            ident = known if already_seen else "b" * 32
+            headers["X-Fraimic-Job"] = ident
             waiting = await client.post(url, headers=headers, data=audio)
             assert waiting.status == 409
             assert waiting.headers["X-Fraimic-Voice"] == "recovering"

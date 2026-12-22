@@ -371,8 +371,10 @@ class Backend:
                 raise web.HTTPConflict(reason="audio_not_uploaded")
             if job.orientation is not None and job.orientation != orientation:
                 raise web.HTTPConflict(reason="orientation_changed")
-            job.orientation = orientation
             if job.state == "uploaded" and job.id not in self.tasks:
+                if self._busy(device, except_job=job.id):
+                    raise web.HTTPConflict(reason="frame_busy")
+                job.orientation = orientation
                 # A failed or interrupted save must not leave a job processing
                 # without a worker. On restart SQLite resumes either state.
                 await self._save(replace(job, state="processing"))
@@ -428,19 +430,19 @@ class Backend:
                 if job.state not in TERMINAL:
                     await self._end_job(job, "uncertain")
 
+    def _check_voice_active(self, job: Job) -> None:
+        if job.state != "processing" or job.expires <= self.clock():
+            raise _VoiceNotDispatched
+
     async def _ha_voice(self, device: Device, job: Job) -> bytes:
         assert self.session is not None
         headers = {"Authorization": f"Bearer {device.bridge_token}",
                    "X-Fraimic-Job": job.id, "X-Fraimic-Orientation": job.orientation or "portrait",
                    "Content-Type": "audio/wav"}
 
-        def check_active() -> None:
-            if job.state != "processing" or job.expires <= self.clock():
-                raise _VoiceNotDispatched
-
         delays = iter(VOICE_RECOVERY_DELAYS)
         while True:
-            check_active()
+            self._check_voice_active(job)
             async with self.session.post(f"{origin(device.ha_url)}/api/fraimic/backend/voice",
                                          data=job.audio, headers=headers, allow_redirects=False) as reply:
                 if reply.status == 200:
@@ -454,7 +456,7 @@ class Backend:
             if delay is None or self.clock() + delay >= job.expires:
                 raise _VoiceNotDispatched
             await asyncio.sleep(delay)
-        check_active()  # Cancellation or expiry can race the forwarding reply.
+        self._check_voice_active(job)
         return await self._vendor_voice(device, job)
 
     @staticmethod
@@ -487,6 +489,7 @@ class Backend:
             if reply.status != 200:
                 raise ValueError("Vendor presign failed")
             grant = await reply.json(content_type=None)
+        self._check_voice_active(job)
         fields = grant.get("fields") or {}
         if not isinstance(fields, dict) or not all(isinstance(v, str) for v in fields.values()):
             raise ValueError("Unexpected vendor upload fields")
@@ -497,12 +500,14 @@ class Backend:
         async with self.session.post(signed(grant["url"]), data=form, allow_redirects=False) as reply:
             if reply.status not in (200, 201, 204):
                 raise ValueError("Vendor upload failed")
+        self._check_voice_active(job)
         async with self.session.post(f"{self.vendor_url}/api/v1/upload/audio/finalize", json={
             **identity, "key": str(grant["key"]), "orientation": job.orientation or "portrait",
         }, allow_redirects=False) as reply:
             if reply.status != 200:
                 raise ValueError("Vendor art failed")
             result = await reply.json(content_type=None)
+        self._check_voice_active(job)
         async with self.session.get(signed(result["presigned_url"]), allow_redirects=False) as reply:
             if reply.status != 200:
                 raise ValueError("Vendor panel failed")
