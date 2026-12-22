@@ -2115,7 +2115,7 @@ class FraimicPanel extends HTMLElement {
         <div class="detail-section-head"><h3>${h(this._frame.name)}</h3><span class="spacer"></span><span class="counter">${h(this._frame.width)} × ${h(this._frame.height)}${this._panelPpi ? ` · ${this._panelPpi} PPI` : ""}</span></div>
         <div class="artwork-viewport${this._previewEnabled && this._previewScale !== "fit" ? " zoomed" : ""}" data-artwork-viewport><div class="crop-stage" style="--art-aspect:${artAspect};--art-rotation:${detail.saved_rotation || 0}deg"><img ${this._imageAttrs(detail.image_url, `${detail.title}${detail.artist ? `, ${detail.artist}` : ""}`)} style="object-fit:${options.fit === "contain" ? "contain" : "fill"}">${cropWindow}</div></div>
         ${editable ? `<div class="crop-tools"><button class="btn small" data-crop-command="reset"><ha-icon icon="mdi:restore"></ha-icon> Reset</button><button class="btn small" data-crop-command="centre"><ha-icon icon="mdi:image-filter-center-focus"></ha-icon> Centre</button><button class="btn small" data-crop-command="in"><ha-icon icon="mdi:magnify-plus-outline"></ha-icon> Zoom in</button><button class="btn small" data-crop-command="out"><ha-icon icon="mdi:magnify-minus-outline"></ha-icon> Zoom out</button></div><p class="crop-hint"><ha-icon icon="mdi:cursor-move"></ha-icon> Drag the crop to choose what stays inside the frame.</p>` : `<p class="crop-hint">${h(fitNotes[options.fit])}.</p>`}
-        ${detail.dimensions_known === false ? '<div class="preview-status" data-artwork-error data-error="true" role="status" hidden>Could not load the picture for cropping. <button class="btn small" data-artwork-retry>Retry image</button></div>' : ""}
+        <div class="preview-status" data-artwork-error data-error="true" role="status" hidden>Could not load the picture. <button class="btn small" data-artwork-retry>Retry image</button></div>
         ${this._detailPreviewTemplate()}
       </div>
       <aside class="detail-inspector" aria-label="Display settings">
@@ -2178,29 +2178,28 @@ class FraimicPanel extends HTMLElement {
     this._previewObserver?.disconnect();
     const viewport = this.shadowRoot.querySelector("[data-artwork-viewport]");
     if (viewport) {
-      if (detail.dimensions_known === false) {
-        // The catalog's 4:3 placeholder is only for layout. Keep edits and saved crops.
-        const image = viewport.querySelector(".crop-stage img");
-        const error = this.shadowRoot.querySelector("[data-artwork-error]");
-        const failed = () => {
-          if (this._detail === detail && image.isConnected && error) error.hidden = false;
-        };
-        this.shadowRoot.querySelector("[data-artwork-retry]")?.addEventListener("click", () => {
-          this._signedPaths.delete(detail.image_url);
-          this._renderDetailModal();
-        });
-        const measure = () => {
-          if (this._detail !== detail || !image.isConnected || this._cropDragging) return;
-          if (!image.naturalWidth || !image.naturalHeight) return failed();
-          Object.assign(detail, { width: image.naturalWidth, height: image.naturalHeight, dimensions_known: true });
-          options.crop ||= this._defaultCrop(detail, this._frame);
-          this._renderDetailModal();
-        };
-        image.addEventListener("error", failed, { once: true });
-        // An unsigned image with no src also reports complete.
-        if (image.complete && (image.naturalWidth || image.currentSrc || image.src)) queueMicrotask(measure);
-        else image.addEventListener("load", measure, { once: true });
-      }
+      const image = viewport.querySelector(".crop-stage img");
+      const error = this.shadowRoot.querySelector("[data-artwork-error]");
+      const failed = () => {
+        if (this._detail === detail && image.isConnected && error) error.hidden = false;
+      };
+      this.shadowRoot.querySelector("[data-artwork-retry]")?.addEventListener("click", () => {
+        this._signedPaths.delete(detail.image_url);
+        this._renderDetailModal();
+      });
+      const measure = () => {
+        if (this._detail !== detail || !image.isConnected) return;
+        if (!image.naturalWidth || !image.naturalHeight) return failed();
+        // Only replace placeholder dimensions. Keep catalog sizes and explicit crops.
+        if (detail.dimensions_known !== false || this._cropDragging) return;
+        Object.assign(detail, { width: image.naturalWidth, height: image.naturalHeight, dimensions_known: true });
+        options.crop ||= this._defaultCrop(detail, this._frame);
+        this._renderDetailModal();
+      };
+      image.addEventListener("error", failed, { once: true });
+      // An unsigned image with no src also reports complete.
+      if (image.complete && (image.naturalWidth || image.currentSrc || image.src)) queueMicrotask(measure);
+      else image.addEventListener("load", measure, { once: true });
       this._previewObserver = new ResizeObserver(() => {
         if (this._cropDragging) return;
         this._sizeArtworkPreview();

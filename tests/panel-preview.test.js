@@ -86,8 +86,11 @@ test("a portrait without catalog dimensions gets a frame-shaped crop when the im
   expect(panel._detailOptions.crop).toEqual(draft);
 });
 
-for (const cause of ["download", "cached image", "signing"]) {
-  test(`a failed ${cause} offers a manual crop retry without losing the draft`, async () => {
+for (const [cause, known] of [
+  ["download", false], ["cached image", false], ["signing", false],
+  ["download", true], ["cached image", true], ["signing", true],
+]) {
+  test(`a failed ${cause} offers retry with ${known ? "known" : "unknown"} dimensions and keeps the crop`, async () => {
     const { panel } = harness();
     const path = "/api/fraimic/gallery/image";
     const image = Object.assign(new EventTarget(), {
@@ -101,7 +104,7 @@ for (const cause of ["download", "cached image", "signing"]) {
     };
     const draft = panel._detailOptions.crop;
     const renders = [];
-    Object.assign(panel._detail, { dimensions_known: false, image_url: path });
+    Object.assign(panel._detail, { dimensions_known: known, image_url: path });
     Object.assign(panel, {
       _frames: [{ id: "frame", name: "Test frame", width: 1600, height: 1200 }],
       _signedPaths: new Map(), _signedPathPromises: new Map(),
@@ -120,12 +123,12 @@ for (const cause of ["download", "cached image", "signing"]) {
     }
     expect(error.hidden).toBe(false);
     expect(renders).toHaveLength(0);
-    expect(panel._detail.dimensions_known).toBe(false);
+    expect(panel._detail.dimensions_known).toBe(known);
     retry.dispatchEvent(new Event("click"));
     expect(renders).toHaveLength(1);
     expect(renders[0]).toContain(`data-path="${path}"`);
     expect(renders[0]).toContain("data-artwork-retry");
-    expect(renders[0]).not.toContain("data-crop-command");
+    expect(renders[0].includes("data-crop-command")).toBe(known);
     expect(panel._detailOptions.crop).toBe(draft);
   });
 }
