@@ -242,8 +242,10 @@ must preserve this directory.
 
 - Up to eight live jobs globally, one active voice window per frame. Audio is
   bounded to 2,128,192 bytes/66 seconds; panel size and palette are checked.
-- Audio expires ten minutes after presign (cleanup runs every 30 seconds) and is erased sooner on success,
-  failure or cancellation. The journal uses SQLite secure deletion. Filesystem
+- Audio tickets expire ten minutes after presign. The companion clears audio
+  on success, failure, cancellation or expiry. Cleanup runs every 30 seconds.
+  A storage outage can delay deletion on disk without extending the ticket.
+  The journal uses SQLite secure deletion. Filesystem
   snapshots/backups may still retain historical blocks; exclude recordings from
   backup retention if that is required.
 - Voice processing has a 480-second listener budget and 450-second HA budget,
@@ -251,13 +253,16 @@ must preserve this directory.
   its provider task. HA unload cancels owned work; its journal prevents replay.
 - HA verifies a journal write before starting transcription, generating art,
   running an Assist command or telling the companion to forward a recording.
-  If that write fails, the call does not start. A refused forwarding write
-  also leaves the current artwork and its overlays intact.
+  If storage fails or HA is stopping, the call does not start. A refused
+  forwarding write also leaves the current artwork and its overlays intact.
 - If the companion restarts during processing, it can resubmit the same job ID
   while it still holds the recording. HA checks the journal before allowing any
-  call. Once the companion receives a 503, it ends the request and deletes the
-  audio. Restoring storage cannot resume that recording. A new request needs
-  a new recording.
+  call. On a 503 the companion drops the audio from memory. It reports the
+  failure to HA only after SQLite saves the outcome and deletes the audio.
+  It retries a failed write during cleanup. If the companion restarts before
+  that write succeeds, the journal can still contain the original recording
+  for same-ID recovery until expiry. After a committed failure a new request
+  needs a new recording.
 - An uncertain provider or command outcome is never invoked again for the same
   job ID. A later reconciliation can reuse a saved creation or return an uncertainty
   card. A failed initial request gets a short final error with no image URL, which
@@ -281,9 +286,11 @@ must preserve this directory.
   of unexpired results. Expired results stay inaccessible even if deleting
   the file has to wait until the next cleanup. HA saves the private journal
   atomically and reads it back to check the write. Pending history changes
-  are retried on the next poll or cleanup. Reload waits for pending writes.
-  Once the library reference and panel file are saved, a failed final status
-  write does not prevent the companion from receiving the finished image.
+  are retried on the next poll or cleanup. Unload waits up to 15 seconds for
+  voice journal writes. If one is still running, HA retries setup for that
+  frame until the old writer finishes, protecting the journal from stale data.
+  Once a library image is saved, a failed rendering or completion status
+  write does not prevent HA from rendering and returning the panel file.
   If storage still fails during reload, HA passes unsaved completion and transfer
   outcomes to the new entry in memory, including across setup retries when the
   companion is offline. A full HA restart before storage recovers

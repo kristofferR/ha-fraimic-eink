@@ -104,7 +104,7 @@ class Backend:
         self.store = Store(database)
         self.clock = clock
         self.jobs: dict[str, Job] = {}
-        self._pending_art_cancellations: set[str] = set()
+        self._pending_terminal: set[str] = set()
         self.wakes: dict[str, int | None] = {}
         self.telemetry: dict[str, dict[str, object]] = {}
         self.lock = asyncio.Lock()
@@ -113,7 +113,12 @@ class Backend:
         self.process_voice = process_voice or self._ha_voice
 
     async def _save(self, job: Job) -> None:
+        # HA remembers terminal reports across restarts. Only publish one
+        # once SQLite can no longer restore the previous active job.
+        if job.state in TERMINAL:
+            self._pending_terminal.add(job.id)
         await asyncio.to_thread(self.store.save, job)
+        self._pending_terminal.discard(job.id)
 
     async def setup(self) -> None:
         self.jobs, self.wakes, self.telemetry = await asyncio.to_thread(self.store.load)
@@ -151,9 +156,9 @@ class Backend:
             # Reconstruct supersession after a restart if an art save failed.
             if (job.kind == "art" and job.state == "ready" and job.offered_at is None
                 and any(v.device == job.device and v.created >= job.created for v in completed_voices)):
-                await self._cancel_art(job)
-            elif job.id in self._pending_art_cancellations:
-                await self._cancel_art(job)
+                await self._end_job(job, "cancelled")
+            elif job.id in self._pending_terminal:
+                await self._end_job(job, job.state)
             if job.expires <= now and job.state not in TERMINAL:
                 job.state = "expired"
                 job.audio = job.asset = b""
@@ -161,19 +166,16 @@ class Backend:
             if job.state in TERMINAL and job.expires + 86400 <= now:
                 await asyncio.to_thread(self.store.delete, job.id)
                 del self.jobs[job.id]
-                self._pending_art_cancellations.discard(job.id)
+                self._pending_terminal.discard(job.id)
 
-    async def _cancel_art(self, art: Job) -> None:
-        art.state, art.asset = "cancelled", b""
-        self._pending_art_cancellations.add(art.id)
+    async def _end_job(self, job: Job, state: str) -> None:
+        """Stop serving the job immediately, retrying failed writes on cleanup."""
+        job.state, job.audio, job.asset = state, b"", b""
         try:
-            await self._save(art)
+            await self._save(job)
         except Exception as error:
-            # Preserve completed voice output and suppress art until a retry saves it.
-            _LOGGER.error("Artwork cancellation could not be saved (%s); retrying on the next tick",
+            _LOGGER.error("Job outcome could not be saved (%s); retrying on the next tick",
                           type(error).__name__)
-        else:
-            self._pending_art_cancellations.discard(art.id)
 
     def _capacity(self, extra: int = 0) -> None:
         active = [j for j in self.jobs.values() if j.state not in TERMINAL]
@@ -367,15 +369,14 @@ class Backend:
                 for art in self.jobs.values():
                     if (art.device == device.id and art.kind == "art" and art.state == "ready"
                         and art.offered_at is None and art.created <= job.created):
-                        await self._cancel_art(art)
+                        await self._end_job(art, "cancelled")
         except asyncio.CancelledError:
             # Retain the same identity for reconciliation after listener restart.
             raise
         except Exception:
             async with self.lock:
                 if job.state not in TERMINAL:
-                    job.state, job.audio = "uncertain", b""
-                    await self._save(job)
+                    await self._end_job(job, "uncertain")
 
     async def _ha_voice(self, device: Device, job: Job) -> bytes:
         assert self.session is not None
@@ -496,7 +497,8 @@ class Backend:
         device = self._bridge(request)
         async with self.lock:
             await self._expire()
-            jobs = [j for j in self.jobs.values() if j.device == device.id]
+            jobs = [j for j in self.jobs.values()
+                    if j.device == device.id and j.id not in self._pending_terminal]
             return response({"busy": self._busy(device), "next_image_utc": self._next_wake(device),
                              "device": self.telemetry.get(device.id, {}),
                              "jobs": [j.status() for j in jobs[-8:]]})

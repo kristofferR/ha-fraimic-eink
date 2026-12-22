@@ -89,6 +89,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: FraimicConfigEntry) -> b
     # Domain-wide singletons (shared by every frame): the media library and the
     # HTTP API. Created by whichever entry loads first.
     domain_data = hass.data.setdefault(DOMAIN, {})
+    if entry.options.get(CONF_DELIVERY_MODE) == DELIVERY_BACKEND:
+        from .backend_voice import DATA_VOICE_DRAINS
+
+        if entry.entry_id in domain_data.get(DATA_VOICE_DRAINS, {}):
+            raise ConfigEntryNotReady("Waiting for the previous voice journal write to finish")
     domain_lock = domain_data.setdefault("domain_setup_lock", asyncio.Lock())
     async with domain_lock:
         if DATA_ARTWORK_CACHE not in domain_data:
@@ -159,15 +164,15 @@ async def async_setup_entry(hass: HomeAssistant, entry: FraimicConfigEntry) -> b
     # Cloud delivery (album schedule wakes the sleeping frame) when selected;
     # must exist before the scheduler starts so it can sync the album cadence.
     entry.runtime_data.cloud = await _async_setup_cloud(hass, entry)
-    if entry.options.get(CONF_DELIVERY_MODE) == DELIVERY_BACKEND:
-        backend = LocalBackend(hass, entry)
-        await backend.async_setup()
-        entry.runtime_data.backend = backend
-        client.backend_managed = True
     try:
+        if entry.options.get(CONF_DELIVERY_MODE) == DELIVERY_BACKEND:
+            backend = LocalBackend(hass, entry)
+            entry.runtime_data.backend = backend
+            await backend.async_setup()
+            client.backend_managed = True
         await _async_start_frame(hass, entry, power, playlists)
     except BaseException:
-        # A setup retry skips async_unload_entry. Finish writes before it starts.
+        # A setup retry skips async_unload_entry. Protect any outstanding writes.
         await _async_shutdown_voice(entry)
         raise
     return True
@@ -266,8 +271,7 @@ async def _async_start_frame(
 
 
 async def _async_shutdown_voice(entry: FraimicConfigEntry) -> None:
-    # HA bounds the wait for on-unload callbacks. A slow journal write
-    # must finish before the replacement entry loads the same file.
+    # Close admission and register any pending drain before HA cancels entry tasks.
     backend = entry.runtime_data.backend
     if backend is not None and backend.voice is not None:
         await backend.voice.async_shutdown()

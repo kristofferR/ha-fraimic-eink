@@ -12,7 +12,7 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 from homeassistant.config_entries import ConfigEntryState
-from homeassistant.core import HomeAssistant
+from homeassistant.core import CoreState, HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
@@ -21,7 +21,9 @@ from PIL import Image
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.fraimic.ai_art import VoiceSettings
-from custom_components.fraimic.backend_voice import ForwardToFraimic, VoiceJobs, pcm_from_wav
+from custom_components.fraimic.backend_voice import (
+    DATA_VOICE_DRAINS, ForwardToFraimic, VoiceJobs, pcm_from_wav,
+)
 from custom_components.fraimic.backend_errors import BackendUnavailable
 from custom_components.fraimic.const import CONF_DELIVERY_MODE, DELIVERY_BACKEND
 from custom_components.fraimic.diagnostics import async_get_config_entry_diagnostics
@@ -184,6 +186,40 @@ async def test_failed_voice_write_before_dispatch(
         command.assert_not_awaited()
 
 
+@pytest.mark.parametrize("stop_at", ["transcript", "journal"])
+async def test_ha_stopping_prevents_assist_dispatch(
+    hass: HomeAssistant, backend_entry: Any, stop_at: str,
+) -> None:
+    entry, _ = backend_entry
+    jobs = entry.runtime_data.backend.voice
+    ident, previous = "a" * 32, hass.state
+    write = jobs.store._async_write_data
+
+    async def transcribe(pcm: bytes) -> str:
+        if stop_at == "transcript":
+            hass.set_state(CoreState.stopping)
+        return "Turn on the light"
+
+    async def save(data: dict) -> None:
+        await write(data)
+        if stop_at == "journal" and data["data"][ident]["state"] == "command":
+            hass.set_state(CoreState.stopping)
+
+    try:
+        with (
+            patch.object(jobs.store, "_async_write_data", save),
+            patch.object(jobs, "_voice", return_value=VoiceSettings(mode="assist")),
+            patch.object(jobs, "_transcribe", side_effect=transcribe),
+            patch.object(jobs, "_command", return_value="Done") as command,
+            pytest.raises(HomeAssistantError),
+        ):
+            await jobs.async_process(ident, audio_fixture(), "portrait")
+        command.assert_not_awaited()
+        assert jobs.jobs[ident]["outcome"] == "failed"
+    finally:
+        hass.set_state(previous)
+
+
 async def test_failed_transcription_is_saved_when_shutdown_holds_lock(
     backend_entry: Any,
 ) -> None:
@@ -214,9 +250,12 @@ async def test_failed_transcription_is_saved_when_shutdown_holds_lock(
     assert saved["state"] == saved["outcome"] == "failed"
 
 
-@pytest.mark.parametrize("blocked_state", ["ready", "failed"])
+@pytest.mark.parametrize("blocked,stored_state", [
+    ({"rendering"}, "ready"), ({"ready"}, "rendering"),
+    ({"rendering", "ready"}, "generating"), ({"failed"}, "ready"),
+])
 async def test_voice_completion_survives_failed_journal_write_and_reload(
-    hass: HomeAssistant, backend_entry: Any, blocked_state: str,
+    hass: HomeAssistant, backend_entry: Any, blocked: set[str], stored_state: str,
 ) -> None:
     entry, _ = backend_entry
     jobs = entry.runtime_data.backend.voice
@@ -224,7 +263,7 @@ async def test_voice_completion_survives_failed_journal_write_and_reload(
     write = jobs.store._async_write_data
 
     async def block_completion(data: dict) -> None:
-        if data["data"][ident]["state"] == blocked_state:
+        if data["data"][ident]["state"] in blocked:
             raise WriteError("disk full")
         await write(data)
 
@@ -233,7 +272,7 @@ async def test_voice_completion_survives_failed_journal_write_and_reload(
         patch.object(VoiceJobs, "_generate", return_value=(image_fixture(), {"provider": "fake"})) as generate,
     ):
         with patch.object(jobs.store, "_async_write_data", block_completion):
-            if blocked_state == "failed":
+            if "failed" in blocked:
                 # The result is on disk when the last handoff step fails.
                 with (
                     patch.object(entry.runtime_data.temporary_overlays, "async_invalidate",
@@ -241,10 +280,9 @@ async def test_voice_completion_survives_failed_journal_write_and_reload(
                     pytest.raises(HomeAssistantError),
                 ):
                     await jobs.async_process(ident, audio, "portrait")
-                assert (await jobs.store.async_load())[ident]["state"] == "ready"
             else:
                 assert len(await jobs.async_process(ident, audio, "portrait")) == 960_000
-                assert (await jobs.store.async_load())[ident]["state"] == "rendering"
+            assert (await jobs.store.async_load())[ident]["state"] == stored_state
             await jobs.async_shutdown()
 
         restarted = VoiceJobs(hass, entry)
@@ -252,8 +290,9 @@ async def test_voice_completion_survives_failed_journal_write_and_reload(
         journal = await restarted.store.async_load()
         assert journal is not None
         saved = journal[ident]
-        assert saved["state"] == blocked_state
-        if blocked_state == "failed":
+        assert saved["state"] == ("failed" if "failed" in blocked else "ready")
+        assert saved["library_image"] == jobs.jobs[ident]["library_image"]
+        if "failed" in blocked:
             assert saved["outcome"] == "failed"
         assert len(await restarted.async_process(ident, audio, "portrait")) == 960_000
         assert "outcome" not in restarted.jobs[ident]
@@ -692,6 +731,53 @@ async def test_status_view_lists_voice_requests_without_tombstones(
     assert jobs.jobs["c" * 32]["transcript"] == "A quiet forest"
 
 
+async def test_stalled_voice_write_defers_replacement_until_drain(
+    hass: HomeAssistant, backend_entry: Any,
+) -> None:
+    entry, request = backend_entry
+    backend = entry.runtime_data.backend
+    voice = backend.voice
+    ident, now = "e" * 32, dt_util.utcnow().timestamp()
+    voice.jobs[ident] = {
+        "state": "ready", "created": now, "hash": "digest", "orientation": "portrait",
+    }
+    await voice._save()
+    started, release = asyncio.Event(), asyncio.Event()
+    write = voice.store._async_write_data
+
+    async def stall(data: dict) -> None:
+        started.set()
+        await release.wait()
+        await write(data)
+
+    with (
+        patch.object(voice.store, "_async_write_data", stall),
+        patch("custom_components.fraimic.backend_voice.SHUTDOWN_TIMEOUT", 0.01),
+        patch("custom_components.fraimic.async_register_panel"),
+        patch("custom_components.fraimic._async_warm_catalogs"),
+        patch("custom_components.fraimic.async_start_sweep", return_value=lambda: None),
+    ):
+        request.return_value = {"jobs": [{"job_id": ident, "state": "served", "served_at": now}]}
+        poll = entry.async_create_background_task(hass, backend.async_status(), "test-voice-poll")
+        try:
+            await asyncio.wait_for(started.wait(), 2)
+            request.return_value = {"jobs": []}
+            with patch.object(VoiceJobs, "async_setup") as open_journal:
+                assert not await asyncio.wait_for(hass.config_entries.async_reload(entry.entry_id), 2)
+                assert entry.state is ConfigEntryState.SETUP_RETRY
+                open_journal.assert_not_awaited()
+            drain = hass.data[entry.domain][DATA_VOICE_DRAINS][entry.entry_id]
+            assert voice.closed and not drain.done()
+        finally:
+            release.set()
+            await asyncio.gather(poll, return_exceptions=True)
+        await asyncio.wait_for(asyncio.shield(drain), 2)
+        assert await hass.config_entries.async_reload(entry.entry_id)
+        replacement = entry.runtime_data.backend.voice
+        assert replacement is not voice
+        assert replacement.jobs[ident]["transfer"]["served_at"] == now
+
+
 @pytest.mark.parametrize("retry_setup", [False, True])
 async def test_voice_outcome_survives_write_errors_during_reload(
     hass: HomeAssistant, backend_entry: Any, retry_setup: bool,
@@ -839,6 +925,41 @@ async def test_voice_card_preview_keeps_request_private(
     original = await hass.async_add_executor_job(library.original_path(image).read_bytes)
     assert original != backend.preview_png
     assert (await library.async_render_for_entry(image.image_id, entry))[0] == packed
+
+
+async def test_cancelled_forward_cannot_publish_a_late_authorization(
+    hass: HomeAssistant, backend_entry: Any,
+) -> None:
+    entry, _ = backend_entry
+    jobs = entry.runtime_data.backend.voice
+    ident, audio = "e" * 32, audio_fixture()
+    started, release = asyncio.Event(), asyncio.Event()
+    write = jobs.store._async_write_data
+
+    async def stall_forward(data: dict) -> None:
+        if data["data"][ident]["state"] == "forwarded":
+            started.set()
+            await release.wait()
+        await write(data)
+
+    with (
+        patch.object(VoiceJobs, "_voice", return_value=VoiceSettings(mode="fraimic")),
+        patch.object(jobs.store, "_async_write_data", stall_forward),
+    ):
+        request = asyncio.create_task(jobs.async_process(ident, audio, "portrait"))
+        try:
+            await asyncio.wait_for(started.wait(), 2)
+            request.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(request, 2)
+        finally:
+            release.set()
+        await jobs.async_shutdown()
+        restarted = VoiceJobs(hass, entry)
+        await restarted.async_setup()
+        assert restarted.jobs[ident]["state"] == "accepted"
+        with pytest.raises(ForwardToFraimic):
+            await restarted.async_process(ident, audio, "portrait")
 
 
 @pytest.mark.parametrize("read_only", [False, True])

@@ -17,7 +17,7 @@ from functools import partial
 from pathlib import Path
 from typing import Any
 
-from homeassistant.core import Context, HomeAssistant
+from homeassistant.core import Context, CoreState, HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
@@ -34,6 +34,8 @@ _LOGGER = logging.getLogger(__name__)
 MAX_VOICE_JOBS = 512
 TERMINAL_TRANSFERS = {"failed", "cancelled", "expired", "uncertain"}
 DATA_PENDING_TRANSFERS = "pending_voice_transfers"
+DATA_VOICE_DRAINS = "voice_drains"
+SHUTDOWN_TIMEOUT = 15
 
 
 def pcm_from_wav(raw: bytes) -> bytes:
@@ -95,10 +97,13 @@ class VoiceJobs:
         if self.entry.entry_id in pending:
             # Keep the handoff available if setup is cancelled during replay.
             reports, states = pending[self.entry.entry_id]
-            for ident, (state, outcome) in states.items():
+            for ident, (state, outcome, image_id) in states.items():
                 job = self.jobs.get(ident)
                 if job and job["state"] != "expired":
                     self._record_state(job, state, outcome)
+                    if image_id and job.get("library_image") != image_id:
+                        job["library_image"] = image_id
+                        self._dirty = True
             await self.async_remember_transfers(reports)
             del pending[self.entry.entry_id]
 
@@ -112,8 +117,22 @@ class VoiceJobs:
         return self._manager().voice(self.entry.entry_id)
 
     async def async_shutdown(self) -> None:
-        # Drain a poll's journal write before a replacement entry loads it.
+        """Bound unload while keeping the journal reserved until all writes settle."""
+        if self.closed:
+            return
         self.closed = True
+        drains = self.hass.data[DOMAIN].setdefault(DATA_VOICE_DRAINS, {})
+        entry_id = self.entry.entry_id
+        drain = self.hass.async_create_background_task(self._drain(), "fraimic-voice-drain")
+        drains[entry_id] = drain
+        drain.add_done_callback(lambda _: drains.pop(entry_id, None))
+        _, pending = await asyncio.wait({drain}, timeout=SHUTDOWN_TIMEOUT)
+        if pending:
+            _LOGGER.warning("Voice journal is still saving. Frame setup will retry until it finishes")
+        else:
+            drain.result()
+
+    async def _drain(self) -> None:
         async with self.lock:
             async with self._write_lock:
                 for task in self.tasks.values():
@@ -126,14 +145,15 @@ class VoiceJobs:
                     {"job_id": ident, **job["transfer"]}
                     for ident, job in self.jobs.items() if "transfer" in job
                 ]
-                # An overlay failure can also leave an unsaved rollback of
-                # the forwarding marker before HA has authorized the call.
+                # A cancelled or refused dispatch may need to undo a marker
+                # that reached disk before HA authorized the call.
                 states = {
-                    ident: (job["state"], job.get("outcome")) for ident, job in self.jobs.items()
-                    if job["state"] in {"ready", "failed"}
-                    or (job["state"] == "accepted" and job.get("mode") == "fraimic")
+                    ident: (job["state"], job.get("outcome"), job.get("library_image"))
+                    for ident, job in self.jobs.items()
+                    if job["state"] in {"ready", "failed", "accepted"}
                 }
-                pending[self.entry.entry_id] = reports, states
+                # A cancelled setup may not yet have replayed its predecessor.
+                pending.setdefault(self.entry.entry_id, (reports, states))
 
     def _record_state(self, job: dict[str, Any], state: str, outcome: str | None = None) -> None:
         """Record an outcome before shutdown can cancel a worker waiting for the lock."""
@@ -147,20 +167,58 @@ class VoiceJobs:
         self._dirty = True
 
     async def _save(self, ident: str | None = None, **changes: object) -> None:
+        previous = self.jobs.get(ident, {}).get("state") if ident is not None else None
+        # HA cancels entry tasks on unload. Keep the lock with the actual
+        # writer, since cancelling its caller cannot stop an executor write.
+        cancelled = asyncio.Event()
+        write = self.hass.async_create_background_task(
+            self._write(ident, changes, cancelled), "fraimic-voice-write"
+        )
+        try:
+            await asyncio.shield(write)
+        except asyncio.CancelledError:
+            cancelled.set()
+            write.add_done_callback(lambda task: None if task.cancelled() else task.exception())
+            if previous is not None and ident is not None and write.done():
+                self._record_state(self.jobs[ident], previous)
+            raise
+        if ident is not None and self._stopping():
+            # Shutdown began during the write. No call has started yet.
+            if previous is not None:
+                self._record_state(self.jobs[ident], previous)
+                await self._flush_changes()
+            raise HomeAssistantError("Voice processing stopped")
+
+    def _stopping(self) -> bool:
+        return self.closed or self.hass.state not in (CoreState.starting, CoreState.running)
+
+    async def _write(
+        self, ident: str | None, changes: dict[str, object], cancelled: asyncio.Event,
+    ) -> None:
         # Store logs write errors and returns normally. Verify each journal
         # boundary before relying on it to suppress a repeated provider call.
         async with self._write_lock:
+            # During shutdown Store.async_load can return a deferred write
+            # from memory. It cannot authorize a provider or forwarding call.
             snapshot = {key: dict(job) for key, job in self.jobs.items()}
             if ident is not None:
+                if cancelled.is_set():
+                    return
+                if self._stopping():
+                    raise HomeAssistantError("Voice processing stopped")
                 snapshot.setdefault(ident, {}).update(changes)
+            deferred = self.hass.state is CoreState.stopping
             await self.store.async_save(snapshot)
+            if deferred:
+                self._dirty = True
+                return
             if await self.store.async_load() != snapshot:
                 raise HomeAssistantError("Could not persist the voice journal")
-            if ident is not None:
+            if ident is not None and not cancelled.is_set() and not self._stopping():
                 # Publish the dispatch only after verification. A poll may
                 # have added a transfer report while the write was in flight.
                 self.jobs.setdefault(ident, {}).update(changes)
-            # A worker can finish while the previous snapshot is being saved.
+            # A cancellation or a worker finishing during I/O needs a new snapshot.
             self._dirty = self.jobs != snapshot
 
     async def _flush_changes(self) -> None:
@@ -226,6 +284,8 @@ class VoiceJobs:
             if self.closed:
                 raise HomeAssistantError("Voice processing stopped")
             await self._cleanup()
+            if self.closed:
+                raise HomeAssistantError("Voice processing stopped")
             job = self.jobs.get(ident)
             if job is not None and (job["hash"] != digest or job["orientation"] != orientation):
                 raise HomeAssistantError("Job content changed")
@@ -252,6 +312,8 @@ class VoiceJobs:
                     if controller is not None:
                         try:
                             await controller.async_invalidate()
+                            if self._stopping():
+                                raise HomeAssistantError("Voice processing stopped")
                         except (Exception, asyncio.CancelledError):
                             # No forwarding response has left HA yet.
                             self._record_state(job, "accepted")
@@ -320,7 +382,11 @@ class VoiceJobs:
                         raise HomeAssistantError("Voice mode is not configured")
                 job["library_image"] = image_id
                 job["state"] = "rendering"
-                await self._save()
+                # No provider call remains. A journal outage must not strand
+                # a saved library creation before the panel can be rendered.
+                self._dirty = True
+                async with self.lock:
+                    await self._flush_changes()
                 packed, preview, _ = await library.async_render_for_entry(image_id, self.entry)
                 await self.hass.async_add_executor_job(self._write_panel, panel, packed)
                 # The library image and panel are already saved. Retrying the

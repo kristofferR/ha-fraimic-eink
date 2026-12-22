@@ -244,7 +244,7 @@ async def test_voice_result_survives_art_cancellation_journal_failure(service, m
     if restart:
         # Simulate losing in-memory cancellation state before the next retry.
         backend.jobs = persisted
-        backend._pending_art_cancellations.clear()
+        backend._pending_terminal.clear()
     second = await finalize(client, signed)
     assert second.status == 200
     assert await first.read() == await second.read()
@@ -441,15 +441,41 @@ async def test_restart_during_retry_keeps_the_completed_transfer(tmp_path):
         assert state["jobs"][0]["confirmed_on_panel"] is False
 
 
-async def test_restart_reconciles_processing_with_same_job_identity(tmp_path):
+@pytest.mark.parametrize("restart", [False, True])
+async def test_only_committed_voice_failure_is_reported(tmp_path, monkeypatch, restart):
+    async def refuse(device, job):
+        raise aiohttp.ClientError("bridge refused request")
+
     path = tmp_path / "state.sqlite3"
-    backend = Backend([DEVICE], "https://frame.example", path)
+    backend = Backend([DEVICE], "https://frame.example", path, process_voice=refuse)
+    save = backend.store.save
+
+    def fail_outcome(job):
+        if job.state == "uncertain":
+            raise OSError("disk full")
+        save(job)
+
     async with TestClient(TestServer(create_app(backend, include_bridge=True))) as client:
         signed = await presign(client)
-        await upload(client, signed)
-        job = backend.jobs[signed["key"]]
-        job.state, job.orientation = "processing", "landscape"
-        await backend._save(job)
+        assert (await upload(client, signed)).status == 200
+        ident = signed["key"]
+        monkeypatch.setattr(backend.store, "save", fail_outcome)
+        assert (await finalize(client, signed)).status == 503
+        assert not backend.jobs[ident].audio
+        persisted, _, _ = await asyncio.to_thread(backend.store.load)
+        assert persisted[ident].state == "processing" and persisted[ident].audio == wav()
+        state = await (await client.get("/bridge/state", headers=AUTH)).json()
+        assert not state["jobs"]  # HA must not remember an outcome SQLite can roll back.
+        if not restart:
+            monkeypatch.setattr(backend.store, "save", save)
+            state = await (await client.get("/bridge/state", headers=AUTH)).json()
+            assert state["jobs"][0]["state"] == "uncertain"
+            assert (await finalize(client, signed)).status == 410
+            persisted, _, _ = await asyncio.to_thread(backend.store.load)
+            assert persisted[ident].state == "uncertain" and not persisted[ident].audio
+            return
+
+    # Restart before the outcome was committed. The same ID can still reconcile.
     calls = []
 
     async def reconcile(device, job):
