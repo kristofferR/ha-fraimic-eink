@@ -301,12 +301,19 @@ must preserve this directory.
   (`capacity_exceeded`) and keeps the recording until the same deadline.
   [Stock firmware does not retry finalize](firmware/voice.md#finalize-http-status-framing-and-failure-ordering).
   Update both HA and the companion for this behavior.
-- Retrieving a saved voice result leaves newer artwork and its temporary
-  overlays intact. If the companion later reports serving the voice file
-  after that picture, HA clears the retained overlay base so a refresh
-  cannot resubmit the old picture. HA checks the artwork ID, content hash
-  and both transfer times. A picture still waiting for delivery keeps its
-  overlays.
+- When HA accepts a recording, it remembers the current preview's job ID.
+  A retry preserves a newer preview and its overlays, whether HA retrieves
+  a frozen result, rebuilds a saved creation or authorizes forwarding.
+  If the companion serves the voice file after that picture, HA clears the
+  matching overlay base so a refresh cannot resubmit the old picture.
+  HA checks the artwork ID, content hash and both transfer times.
+  A picture still waiting for delivery keeps its overlays.
+- HA sends the preview ID in `X-Fraimic-Job` on `GET /bridge/state`. Alongside
+  the eight recent jobs, the companion includes the requested job and the
+  most recently served voice job for that frame if still retained and
+  missing from the snapshot. Optional telemetry text may be omitted to
+  keep the response within 4,095 bytes. Older companions return only the
+  eight recent jobs.
 - An uncertain provider or command outcome is never invoked again for the same
   job ID. A later reconciliation can reuse a saved creation or return an uncertainty
   card. A failed initial request gets a short final error with no image URL, which
@@ -325,7 +332,7 @@ must preserve this directory.
   count the attempt. If that exhausts the ticket, queue the picture again
   or make a new recording.
 - Voice history saves observed outcomes across reloads and after a request
-  leaves the companion's eight-job snapshot. A recording awaiting same-ID
+  leaves the companion's snapshot. A recording awaiting same-ID
   recovery shows Working.
   If the companion ends a request while HA still has an earlier processing
   step on disk, HA keeps the terminal report and won't forward the recording again.

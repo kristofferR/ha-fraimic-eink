@@ -104,6 +104,42 @@ async def test_stock_voice_round_trip_headers_exact_bytes_and_retry(service):
     assert (await (await client.get("/bridge/state", headers=AUTH)).json())["busy"] is False
 
 
+async def test_state_includes_late_voice_and_preview_outside_recent_jobs(service):
+    backend, client, now, _ = service
+    voice = await presign(client)
+    assert (await upload(client, voice)).status == 200
+    recording = backend.jobs[voice["key"]]
+    recording.orientation = "landscape"  # Retained for a matching finalize.
+    now[0] += 1
+    art = "a" * 32
+    headers = {**AUTH, "X-Fraimic-Job": art}
+    assert (await client.post("/bridge/delivery", headers=headers, data=PANEL)).status == 200
+    assert await (await client.get(f"/panel/{backend.jobs[art].asset_ticket}")).read() == PANEL
+    now[0] += DEVICE.settle + 1
+    recent = []
+    for _ in range(8):
+        key = (await presign(client))["key"]
+        assert (await client.post("/bridge/cancel", headers=AUTH, json={"job_id": key})).status == 200
+        recent.append(key)
+
+    assert (await finalize(client, voice)).status == 200
+    before = await (await client.get("/bridge/state", headers=headers)).json()
+    assert [j["job_id"] for j in before["jobs"]] == [art, *recent]
+    assert await (await client.get(f"/panel/{recording.asset_ticket}")).read() == PANEL
+    backend.telemetry[DEVICE.id] = {
+        "last_seen": now[0], "battery_percent": 80,
+        **{key: "\U0001f30d" * 64 for key in ("current_version", "orientation", "is_periodic_poll")},
+    }
+    reply = await client.get("/bridge/state", headers=headers)
+    assert reply.status == 200 and len(await reply.read()) <= 4095
+    state = await reply.json()
+    assert state["device"] == {"last_seen": now[0], "battery_percent": 80}
+    reports = {j["job_id"]: j for j in state["jobs"]}
+    assert set(reports) == {recording.id, art, *recent}
+    assert reports[recording.id]["served_at"] > reports[art]["served_at"]
+    assert reports[art]["content_hash"] == backend.jobs[art].content_hash
+
+
 @pytest.mark.parametrize("field,value", [("device_key", "wrong"), ("user_id", "wrong"), ("user_id", None)])
 async def test_identity_is_bound_to_enrolled_user(service, field, value):
     _, client, _, _ = service

@@ -398,6 +398,8 @@ class VoiceJobs:
         await self._flush_changes()
 
     async def async_process(self, ident: str, audio: bytes, orientation: str) -> bytes:
+        backend = self.entry.runtime_data.backend
+        before = backend.preview if backend is not None else None
         pcm = await self.hass.async_add_executor_job(pcm_from_wav, audio)
         digest = hashlib.sha256(audio).hexdigest()
         # Reopening may itself be waiting on storage under self.lock. Never
@@ -439,6 +441,7 @@ class VoiceJobs:
                     job = self.jobs[ident] = {
                         "created": time.time(), "state": "accepted",
                         "hash": digest, "orientation": orientation,
+                        "previous_job": (before or {}).get("job"),
                     }
                     try:
                         await self._save(ident)
@@ -460,44 +463,59 @@ class VoiceJobs:
                     except (HomeAssistantError, OSError):
                         await self._flush_changes()
                         raise
-                    controller = self.entry.runtime_data.temporary_overlays
-                    if controller is not None:
-                        try:
-                            await controller.async_invalidate()
-                            if not self._can_dispatch(ident):
-                                raise HomeAssistantError("Voice processing stopped")
-                        except (Exception, asyncio.CancelledError):
-                            # No forwarding response has left HA yet.
-                            self._record_state(job, "accepted")
-                            await self._flush_changes()
-                            raise
+                    try:
+                        await self._handoff(ident, job, before)
+                        if not self._can_dispatch(ident):
+                            raise HomeAssistantError("Voice processing stopped")
+                    except (Exception, asyncio.CancelledError):
+                        # No forwarding response has left HA yet.
+                        self._record_state(job, "accepted")
+                        await self._flush_changes()
+                        raise
                     raise ForwardToFraimic
                 task = self.entry.async_create_background_task(
-                    self.hass, self._run(ident, pcm, job), f"fraimic-voice-{ident}"
+                    self.hass, self._run(ident, pcm, job, before), f"fraimic-voice-{ident}"
                 )
                 if not task.done():  # An eager task may have returned a frozen result already.
                     self.tasks[ident] = task
                     task.add_done_callback(lambda _: self.tasks.pop(ident, None))
         return await asyncio.shield(task)
 
-    async def _run(self, ident: str, pcm: bytes, job: dict[str, Any]) -> bytes:
+    async def _handoff(
+        self, ident: str, job: dict[str, Any], before: dict[str, Any] | None,
+        *, image_id: str | None = None, preview: bytes | None = None,
+    ) -> None:
+        """Only replace artwork that predates this request, even on a retry."""
+        runtime = self.entry.runtime_data
+        async with runtime.upload_lock:
+            backend = runtime.backend
+            # The ID spans restarts. The object check also protects a fresh
+            # handoff of the same image while this request was running.
+            if (self.closed or backend is None or backend.preview is not before
+                or (before or {}).get("job") not in (ident, job.get("previous_job"))):
+                return
+            if image_id is not None:
+                backend.set_preview(ident, preview, title="Voice request", source={"library_image": image_id})
+            controller = runtime.temporary_overlays
+            if controller is not None:
+                await controller.async_invalidate(upload_lock_held=True)
+
+    async def _run(
+        self, ident: str, pcm: bytes, job: dict[str, Any], before: dict[str, Any] | None,
+    ) -> bytes:
         panel = self.directory / f"{ident}.bin"
-        scheduler = self.entry.runtime_data.scheduler
+        runtime = self.entry.runtime_data
+        scheduler = runtime.scheduler
         if scheduler is not None:
             scheduler.begin_external_upload()
         try:
             async with asyncio.timeout(450):
                 if job["state"] == "ready":
                     packed = await self.hass.async_add_executor_job(panel.read_bytes)
-                    # A retry can arrive after the companion accepted newer art.
-                    # Check the latest handoff under the same lock as artwork sends.
-                    runtime = self.entry.runtime_data
-                    async with runtime.upload_lock:
-                        backend = runtime.backend
-                        controller = runtime.temporary_overlays
-                        if (controller is not None and controller.base is not None
-                            and backend is not None and (backend.preview or {}).get("job") == ident):
-                            await controller.async_invalidate(upload_lock_held=True)
+                    controller = runtime.temporary_overlays
+                    if (controller is not None and controller.base is not None
+                        and (before or {}).get("job") == ident):
+                        await self._handoff(ident, job, before)
                     return packed
                 library = get_library(self.hass)
                 if library is None:
@@ -551,8 +569,7 @@ class VoiceJobs:
                 self._record_state(job, "ready", "uncertain" if job.get("outcome") == "uncertain" else None)
                 async with self.lock:
                     await self._flush_changes()
-                backend = self.entry.runtime_data.backend
-                if backend is not None:
+                if runtime.backend is not None:
                     image = library.get(image_id)
                     if image.creation and (image.creation.metadata or {}).get("kind") == "result_card":
                         # Player artwork is shared with non-admin HA users.
@@ -561,12 +578,7 @@ class VoiceJobs:
                             result_card, "Open this voice result in the private library.",
                             width=width, height=height, label="VOICE REQUEST",
                         ))
-                    backend.set_preview(ident, preview, title="Voice request", source={"library_image": image_id})
-                # The companion owns the handoff, not a confirmed display.
-                # Retained older artwork must never refresh over this result.
-                controller = self.entry.runtime_data.temporary_overlays
-                if controller is not None:
-                    await controller.async_invalidate()
+                    await self._handoff(ident, job, before, image_id=image_id, preview=preview)
                 return packed
         except asyncio.CancelledError:
             raise

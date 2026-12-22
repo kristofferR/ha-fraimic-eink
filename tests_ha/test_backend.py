@@ -159,8 +159,57 @@ async def test_frozen_voice_retry_preserves_newer_artwork_and_overlays(
     # Only a later completed transfer can retire this picture's overlay base.
     request.return_value = {"jobs": [report, art]}
     await backend.async_status()
+    request.assert_awaited_with("GET", "/bridge/state", job_id=preview["job"])
     assert overlays.base is None and not overlays.active
     assert not (await overlays._store.async_load())["base"]
+
+
+@pytest.mark.parametrize("handoff", ["before_retry", "during_render", "unchanged"])
+async def test_rebuilding_a_saved_creation_respects_later_artwork(
+    hass: HomeAssistant, backend_entry: Any, handoff: str,
+) -> None:
+    entry, _ = backend_entry
+    backend = entry.runtime_data.backend
+    overlays = entry.runtime_data.temporary_overlays
+    library = get_library(hass)
+    assert library is not None
+    ident, audio = "f" * 32, audio_fixture()
+    backend.set_preview("a" * 32, None, title="Original artwork")
+    with (
+        patch.object(VoiceJobs, "_transcribe", return_value="A forest") as stt,
+        patch.object(VoiceJobs, "_generate", return_value=(image_fixture(), {})) as generate,
+    ):
+        # Interrupt after the creation is saved, before the panel is frozen.
+        with patch.object(library, "async_render_for_entry", side_effect=asyncio.CancelledError):
+            with pytest.raises(asyncio.CancelledError):
+                await backend.voice.async_process(ident, audio, "portrait")
+        recovered = VoiceJobs(hass, entry)
+        await recovered.async_setup()
+        assert recovered.jobs[ident]["state"] == "rendering"
+
+        async def replace_art() -> None:
+            assert (await async_render_and_upload(hass, entry, image_fixture()))["backend_queued"]
+            await overlays.async_show([{"id": "note", "type": "text", "options": {"literal": "Lunch"}}], 1800)
+
+        if handoff == "before_retry":
+            await replace_art()
+        render = library.async_render_for_entry
+
+        async def rebuild(image_id: str, owner: Any) -> Any:
+            if handoff == "during_render":
+                await replace_art()
+            return await render(image_id, owner)
+
+        with patch.object(library, "async_render_for_entry", rebuild):
+            packed = await asyncio.wait_for(recovered.async_process(ident, audio, "portrait"), 5)
+        assert len(packed) == 960_000 and recovered.jobs[ident]["state"] == "ready"
+        stt.assert_awaited_once()
+        generate.assert_awaited_once()
+        if handoff == "unchanged":
+            assert backend.preview["job"] == ident
+        else:
+            assert backend.preview["job"] == backend.pending["id"]
+            assert overlays.base is not None and overlays.active
 
 
 async def test_uncertain_generation_is_not_repeated_after_ha_restart(
@@ -1216,8 +1265,12 @@ async def test_cancelled_forward_cannot_publish_a_late_authorization(
         restarted = VoiceJobs(hass, entry)
         await restarted.async_setup()
         assert restarted.jobs[ident]["state"] == "accepted"
+        assert (await async_render_and_upload(hass, entry, image_fixture()))["backend_queued"]
+        overlays = entry.runtime_data.temporary_overlays
+        base = overlays.base
         with pytest.raises(ForwardToFraimic):
             await restarted.async_process(ident, audio, "portrait")
+        assert base is not None and overlays.base is base
 
 
 @pytest.mark.parametrize("read_only", [False, True])
@@ -1263,7 +1316,8 @@ async def test_fraimic_voice_mode_keeps_job_retryable_if_overlay_invalidation_fa
     jobs = entry.runtime_data.backend.voice
     ident, audio = "f" * 32, audio_fixture()
 
-    async def refuse() -> None:
+    async def refuse(*, upload_lock_held: bool) -> None:
+        assert upload_lock_held and entry.runtime_data.upload_lock.locked()
         if read_only:
             jobs.store.make_read_only()  # The rollback write fails too.
         raise HomeAssistantError("Storage unavailable")

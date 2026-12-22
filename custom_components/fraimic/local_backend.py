@@ -170,7 +170,7 @@ class LocalBackend:
                 if deadline is not None and deadline <= time.time() + 30:
                     deadline = int(time.time() + 60)
                 await self.async_schedule(deadline)
-            self.status = await self.request("GET", "/bridge/state")
+            self.status = await self.request("GET", "/bridge/state", job_id=(self.preview or {}).get("job"))
             if self.voice is not None:
                 if not self.voice.closed:
                     self.voice.remember_transfers(self.status.get("jobs") or [])

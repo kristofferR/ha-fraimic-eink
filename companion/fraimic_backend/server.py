@@ -608,9 +608,23 @@ class Backend:
             await self._expire()
             jobs = [j for j in self.jobs.values() if j.device == device.id
                     and not (j.state in TERMINAL and j.id in self._pending_saves)]
-            return response({"busy": self._busy(device), "next_image_utc": self._next_wake(device),
-                             "device": self.telemetry.get(device.id, {}),
-                             "jobs": [j.status() for j in jobs[-8:]]})
+            recent = jobs[-8:]
+            # A resumed recording can finish long after both jobs left the
+            # snapshot. Include the requested handoff and latest voice transfer.
+            if len(jobs) > 8 and (preview := request.headers.get("X-Fraimic-Job")):
+                voice = max((j for j in jobs if j.kind == "voice" and j.served_at is not None),
+                            key=lambda j: j.served_at or 0, default=None)
+                recent = [j for j in jobs[:-8] if j.id == preview or j is voice] + recent
+            telemetry = self.telemetry.get(device.id, {})
+            body = {"busy": self._busy(device), "next_image_utc": self._next_wake(device),
+                    "device": telemetry, "jobs": [j.status() for j in recent]}
+            try:
+                return response(body)
+            except ValueError:
+                # JSON escaping can expand the optional poll strings beyond
+                # the wire limit. Keep contact, battery and transfer evidence.
+                body["device"] = {k: v for k, v in telemetry.items() if k in {"last_seen", "battery_percent"}}
+                return response(body)
 
     async def schedule(self, request: web.Request) -> web.Response:
         device = self._bridge(request)
