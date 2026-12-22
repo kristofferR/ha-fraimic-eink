@@ -687,6 +687,56 @@ async def test_voice_recovery_requires_explicit_pause_and_keeps_original_expiry(
             assert not restarted.jobs[ident].audio
 
 
+@pytest.mark.parametrize("limit", ["slots", "bytes"])
+async def test_retained_recordings_release_shared_capacity(tmp_path, monkeypatch, limit):
+    async def recovering(request):
+        await request.read()
+        return web.Response(status=409, headers={"X-Fraimic-Voice": "recovering"})
+
+    monkeypatch.setattr("fraimic_backend.server.VOICE_RECOVERY_DELAYS", ())
+    if limit == "slots":
+        monkeypatch.setattr("fraimic_backend.server.MAX_JOBS", 2)
+    ha = web.Application()
+    ha.router.add_post("/api/fraimic/backend/voice", recovering)
+    path = tmp_path / "voice.sqlite3"
+    async with TestServer(ha) as server:
+        first = replace(DEVICE, ha_url=str(server.make_url("/")))
+        other = replace(DEVICE, id="second", device_key="other-key", bridge_token="other-secret-" * 4)
+        backend = Backend([first, other], "https://frame.example", path)
+        async with TestClient(TestServer(create_app(backend))) as frame:
+            for _ in range(2):
+                signed = await presign(frame)
+                assert (await upload(frame, signed)).status == 200
+                assert (await finalize(frame, signed)).status == 503
+
+    process = AsyncMock(return_value=PANEL)
+    restarted = Backend([first, other], "https://frame.example", path, process_voice=process)
+    async with TestClient(TestServer(create_app(restarted, include_bridge=True))) as frame:
+        url = "/api/v1/upload/audio/presign"
+        identity = {**IDENTITY, "device_key": other.device_key}
+        auth = {"Authorization": f"Bearer {other.bridge_token}"}
+        if limit == "slots":
+            assert (await frame.post(url, json=IDENTITY)).status == 503
+        art = {**auth, "X-Fraimic-Job": "d" * 32}
+        assert (await frame.post("/bridge/delivery", headers=art, data=PANEL)).status == 200
+        if limit == "bytes":
+            # Two retained WAVs, one picture and a new recording with its future panel.
+            budget = 2 * len(wav()) + len(PANEL) + MAX_AUDIO + other.panel_size
+            monkeypatch.setattr("fraimic_backend.server.MAX_STORAGE", budget - 1)
+            assert (await frame.post(url, json=identity)).status == 503
+            monkeypatch.setattr("fraimic_backend.server.MAX_STORAGE", budget)
+        fresh = await frame.post(url, json=identity)
+        assert fresh.status == 200
+        blocked = await finalize(frame, signed)
+        assert blocked.status == 503 and (await blocked.json())["error"] == "capacity_exceeded"
+        process.assert_not_awaited()
+        assert restarted.jobs[signed["key"]].audio == wav()
+        cancel = await frame.post("/bridge/cancel", headers=auth, json={"job_id": (await fresh.json())["key"]})
+        assert cancel.status == 200
+        assert (await finalize(frame, signed)).status == 200
+        process.assert_awaited_once()
+
+
 @pytest.mark.parametrize("end", ["cancelled", "expired"])
 async def test_late_forward_authorization_cannot_send_an_ended_recording(service, monkeypatch, end):
     backend, frame, now, _ = service

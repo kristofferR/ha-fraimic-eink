@@ -240,8 +240,14 @@ timestamp. Keep the database and private configuration in backups. One process
 must own each database; do not run two replicas against it. Rotation/restarts
 must preserve this directory.
 
-- Up to eight live jobs globally, one active voice window per frame. Audio is
-  bounded to 2,128,192 bytes/66 seconds; panel size and palette are checked.
+- The companion has eight active job slots and allows one active voice
+  request per frame. A recording waiting for recovery releases its slot.
+  At eight waiting recordings on one frame, the companion refuses new
+  recordings on that frame until one resumes, expires or is cancelled.
+  Other frames can still request recordings and artwork.
+- The shared 64 MiB payload budget includes retained audio, panel files and
+  space reserved for pending uploads and results. Audio is limited to
+  2,128,192 bytes and 66 seconds. The companion checks panel size and palette.
 - Audio tickets expire ten minutes after presign. The companion clears audio
   on success, failure, cancellation or expiry. Cleanup runs every 30 seconds.
   A storage outage can delay deletion on disk without extending the ticket.
@@ -287,7 +293,9 @@ must preserve this directory.
   The companion releases the frame for other artwork and recordings. It
   keeps the upload for a matching finalize until the original ten-minute
   deadline. A matching finalize returns HTTP 409 if another recording,
-  artwork offer, download or render guard holds the frame.
+  artwork offer, download or render guard holds the frame. If there is no
+  free job slot or space for the result, it returns HTTP 503
+  (`capacity_exceeded`) and keeps the recording until the same deadline.
   [Stock firmware does not retry finalize](firmware/voice.md#finalize-http-status-framing-and-failure-ordering).
   Update both HA and the companion for this behavior.
 - An uncertain provider or command outcome is never invoked again for the same

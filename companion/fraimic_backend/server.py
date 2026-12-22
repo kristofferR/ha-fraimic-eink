@@ -214,10 +214,28 @@ class Backend:
         job.state, job.audio, job.asset = state, b"", b""
         await self._save_outcome(job)
 
-    def _capacity(self, extra: int = 0) -> None:
-        active = [j for j in self.jobs.values() if j.state not in TERMINAL]
-        if (len(active) >= MAX_JOBS or len(self.tasks) >= MAX_JOBS
-            or sum(len(j.audio) + len(j.asset) for j in active) + extra > MAX_STORAGE):
+    def _capacity(self, reserved: int, *, recording_for: str | None = None,
+                  current: Job | None = None) -> None:
+        """Admit one active job, replacing its existing reservation on finalize."""
+        active = retained = 0
+        for job in self.jobs.values():
+            if job is current or job.state in TERMINAL:
+                continue
+            reserved += len(job.audio) + len(job.asset)
+            if job.awaiting_recovery:
+                # Limit new recordings on this frame without evicting a WAV
+                # or charging an idle upload against another frame's slots.
+                if job.device == recording_for:
+                    retained += 1
+                continue
+            active += 1
+            # Account for bytes promised to other frames before they arrive.
+            if job.state == "uploading":
+                reserved += MAX_AUDIO
+            if job.state in {"uploading", "uploaded", "processing"}:
+                device = self.devices.get(job.device)
+                reserved += device.panel_size if device else MAX_PANEL
+        if max(active, retained, len(self.tasks)) >= MAX_JOBS or reserved > MAX_STORAGE:
             raise web.HTTPServiceUnavailable(reason="capacity_exceeded")
 
     def _device(self, key: object, user: object = _NO_USER) -> Device:
@@ -314,7 +332,7 @@ class Backend:
             await self._expire()
             if self._busy(device):
                 raise web.HTTPConflict(reason="frame_busy")
-            self._capacity(MAX_AUDIO + device.panel_size)
+            self._capacity(MAX_AUDIO + device.panel_size, recording_for=device.id)
             now = self.clock()
             job = Job(secrets.token_hex(16), device.id, "voice", "uploading", now,
                       now + JOB_TTL, secrets.token_urlsafe(32), secrets.token_urlsafe(32))
@@ -374,6 +392,7 @@ class Backend:
             if job.state == "uploaded" and job.id not in self.tasks:
                 if self._busy(device, except_job=job.id):
                     raise web.HTTPConflict(reason="frame_busy")
+                self._capacity(len(job.audio) + device.panel_size, current=job)
                 job.orientation = orientation
                 # A failed or interrupted save must not leave a job processing
                 # without a worker. On restart SQLite resumes either state.
