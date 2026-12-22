@@ -834,6 +834,44 @@ async def test_voice_recovery_requires_explicit_pause_and_keeps_original_expiry(
             assert not restarted.jobs[ident].audio
 
 
+@pytest.mark.parametrize("completed", [True, False])
+async def test_retained_finalize_identifies_intervening_voice_results(tmp_path, monkeypatch, completed):
+    now = [1_800_000_000.0]
+    calls = []
+
+    async def voice(request):
+        await request.read()
+        calls.append(request.headers)
+        if len(calls) == 1 or (len(calls) == 2 and not completed):
+            return web.Response(status=409, headers={"X-Fraimic-Voice": "recovering"})
+        return web.Response(body=PANEL)
+
+    monkeypatch.setattr("fraimic_backend.server.VOICE_RECOVERY_DELAYS", ())
+    ha = web.Application()
+    ha.router.add_post("/api/fraimic/backend/voice", voice)
+    async with TestServer(ha) as server:
+        device = replace(DEVICE, ha_url=str(server.make_url("/")))
+        path = tmp_path / "voice.sqlite3"
+        backend = Backend([device], "https://frame.example", path, clock=lambda: now[0])
+        async with TestClient(TestServer(create_app(backend))) as frame:
+            old = await presign(frame)
+            assert (await upload(frame, old)).status == 200
+            assert (await finalize(frame, old)).status == 503
+            now[0] += 1
+            newer = await presign(frame)
+            assert (await upload(frame, newer)).status == 200
+            assert (await finalize(frame, newer)).status == (200 if completed else 503)
+        now[0] += 181
+        restarted = Backend([device], "https://frame.example", path, clock=lambda: now[0])
+        async with TestClient(TestServer(create_app(restarted))) as frame:
+            assert (await finalize(frame, old)).status == 200
+            assert [c["X-Fraimic-Job"] for c in calls] == [old["key"], newer["key"], old["key"]]
+            assert "X-Fraimic-Newer-Art" not in calls[1]
+            assert "X-Fraimic-Newer-Voice" not in calls[1]
+            assert calls[2].get("X-Fraimic-Newer-Art") == ("1" if completed else None)
+            assert calls[2].get("X-Fraimic-Newer-Voice") == (None if completed else newer["key"])
+
+
 @pytest.mark.parametrize("limit", ["slots", "bytes"])
 async def test_retained_recordings_release_shared_capacity(tmp_path, monkeypatch, limit):
     async def recovering(request):

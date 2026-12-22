@@ -561,9 +561,12 @@ class BackendVoiceView(HomeAssistantView):
                     audio.extend(chunk)
                     if len(audio) > 2_128_192:
                         raise web.HTTPRequestEntityTooLarge(max_size=2_128_192, actual_size=len(audio))
-            packed = await backend.voice.async_process(
-                ident, bytes(audio), orientation, newer_art=request.headers.get("X-Fraimic-Newer-Art") == "1",
+            preview = (backend.preview or {}).get("job")
+            newer_art = (
+                request.headers.get("X-Fraimic-Newer-Art") == "1"
+                or preview in request.headers.get("X-Fraimic-Newer-Voice", "").split(",")
             )
+            packed = await backend.voice.async_process(ident, bytes(audio), orientation, newer_art=newer_art)
         except ForwardToFraimic:
             return web.Response(status=202, headers={"X-Fraimic-Forward": "fraimic", "Cache-Control": "no-store"})
         except VoiceRecoveryPending:

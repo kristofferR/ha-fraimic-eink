@@ -194,6 +194,30 @@ async def test_first_voice_admission_preserves_intervening_art(
     assert base is not None and overlays.base is base and overlays.active
 
 
+@pytest.mark.parametrize("matches", [True, False])
+async def test_voice_retry_only_preserves_a_matching_unconfirmed_preview(
+    hass: HomeAssistant, backend_entry: Any, hass_client_no_auth: Any, matches: bool,
+) -> None:
+    entry, _ = backend_entry
+    backend = entry.runtime_data.backend
+    old, newer = "a" * 32, "b" * 32
+    backend.set_preview(newer, image_fixture(), title="Voice request")
+    candidates = ["c" * 32, newer if matches else "d" * 32]
+    headers = {"Authorization": f"Bearer {entry.options[CONF_BACKEND_TOKEN]}",
+               "X-Fraimic-Job": old, "X-Fraimic-Orientation": "portrait",
+               "X-Fraimic-Newer-Voice": ",".join(candidates)}
+    bridge = await hass_client_no_auth()
+    with (
+        patch.object(VoiceJobs, "_transcribe", return_value="A quiet forest"),
+        patch.object(VoiceJobs, "_generate", return_value=(image_fixture(), {})),
+    ):
+        reply = await bridge.post("/api/fraimic/backend/voice", headers=headers, data=audio_fixture())
+        assert reply.status == 200
+        assert len(await reply.read()) == 960_000
+    assert (await backend.voice.store.async_load())[old]["preserve_art"] is matches
+    assert backend.preview["job"] == (newer if matches else old)
+
+
 @pytest.mark.parametrize("error", ["overlay_superseded", "other"])
 async def test_overlay_refresh_needs_explicit_transfer_evidence_without_a_poll(
     hass: HomeAssistant, aioclient_mock: AiohttpClientMocker, backend_entry: Any, error: str,

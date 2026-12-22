@@ -33,6 +33,7 @@ _NO_USER = object()
 _LOGGER = logging.getLogger(__name__)
 TRANSFER_TIMEOUT = 6  # Allow SQLite's five-second busy timeout.
 VOICE_RECOVERY_DELAYS = (1, 2, 4, 8)  # Part of the existing 480-second finalize budget.
+MAX_VOICE_HINTS = 64  # At most 2,111 bytes of comma-separated job IDs.
 
 
 class _VoiceNotDispatched(Exception):
@@ -482,16 +483,27 @@ class Backend:
         if job.state != "processing" or job.expires <= self.clock():
             raise _VoiceNotDispatched
 
+    def _newer_art_headers(self, job: Job) -> dict[str, str]:
+        """Protect newer handoffs when a retained recording first reaches HA."""
+        unconfirmed: list[str] = []
+        for other in self.jobs.values():
+            if other.device != job.device or other.id == job.id or other.created < job.created:
+                continue
+            if other.kind == "art" or other.content_hash:
+                return {"X-Fraimic-Newer-Art": "1"}
+            # HA may have saved a preview just before we lost its reply. Only
+            # HA can tell which of these finalize attempts became its preview.
+            if other.orientation is not None:
+                if len(unconfirmed) == MAX_VOICE_HINTS:
+                    return {"X-Fraimic-Newer-Art": "1"}  # Preserve on overflow.
+                unconfirmed.append(other.id)
+        return {"X-Fraimic-Newer-Voice": ",".join(unconfirmed)} if unconfirmed else {}
+
     async def _ha_voice(self, device: Device, job: Job) -> bytes:
         assert self.session is not None
         headers = {"Authorization": f"Bearer {device.bridge_token}",
                    "X-Fraimic-Job": job.id, "X-Fraimic-Orientation": job.orientation or "portrait",
-                   "Content-Type": "audio/wav"}
-        # A retained recording may reach HA for the first time after this
-        # frame has accepted other art. Use the companion clock and keep art on ties.
-        if any(j.device == device.id and j.kind == "art" and j.created >= job.created
-               for j in self.jobs.values()):
-            headers["X-Fraimic-Newer-Art"] = "1"
+                   "Content-Type": "audio/wav", **self._newer_art_headers(job)}
 
         delays = iter(VOICE_RECOVERY_DELAYS)
         while True:

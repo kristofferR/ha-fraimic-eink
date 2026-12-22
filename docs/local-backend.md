@@ -304,11 +304,17 @@ must preserve this directory.
 - When HA accepts a recording, it remembers the current preview's job ID.
   A retry preserves a newer preview and its overlays, whether HA retrieves
   a frozen result, rebuilds a saved creation or authorizes forwarding.
-  If the companion accepted artwork after the recording but before HA
-  first saw it, the companion sends `X-Fraimic-Newer-Art: 1`. This comparison
-  uses the companion clock alone and preserves the picture on a tie.
-  For older journals without a previous job ID, HA only replaces another
-  preview if its HA timestamp predates the recording's admission to HA.
+  If the companion has already accepted newer artwork or produced a newer
+  voice result for the same frame, it sends `X-Fraimic-Newer-Art: 1`.
+  It compares request times on its own clock and preserves the picture
+  on a tie. For older journals without a previous job ID, HA only replaces
+  another preview if its HA timestamp predates the recording's admission to HA.
+- HA can save a voice preview just before the companion loses the reply.
+  For newer recordings without a confirmed result, the companion sends
+  up to 64 same-frame job IDs in `X-Fraimic-Newer-Voice`. HA preserves the
+  preview if its ID matches. Above that limit, the companion asks HA to
+  keep the current preview. The older result remains available to the
+  requesting client. Update both HA and the companion for this check.
 - HA saves the clean artwork, accepted job ID and submitted content hash
   together. An interrupted preview save no longer changes which picture
   the overlays belong to. For older saves, HA checks the delivery journal
