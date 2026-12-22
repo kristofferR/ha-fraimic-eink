@@ -430,7 +430,7 @@ class BackendVoiceView(HomeAssistantView):
     requires_auth = False
 
     async def post(self, request: web.Request) -> web.Response:
-        from .backend_voice import ForwardToFraimic
+        from .backend_voice import ForwardToFraimic, VoiceRecoveryPending
 
         hass: HomeAssistant = request.app[KEY_HASS]
         authorization = request.headers.get("Authorization", "").encode("utf-8", "surrogateescape")
@@ -454,6 +454,8 @@ class BackendVoiceView(HomeAssistantView):
             packed = await backend.voice.async_process(ident, bytes(audio), orientation)
         except ForwardToFraimic:
             return web.Response(status=202, headers={"X-Fraimic-Forward": "fraimic", "Cache-Control": "no-store"})
+        except VoiceRecoveryPending:
+            return web.Response(status=409, headers={"X-Fraimic-Voice": "recovering", "Cache-Control": "no-store"})
         except (HomeAssistantError, ValueError, OSError):
             # Exception messages can contain transcript/provider URLs.
             return web.Response(status=503, text="voice_job_failed")

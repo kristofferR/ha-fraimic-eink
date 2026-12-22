@@ -262,14 +262,25 @@ must preserve this directory.
   memory. A full HA restart can lose that correction.
 - If the companion restarts during processing, it can resubmit the same job ID
   while it still holds the recording. HA checks the journal before allowing any
-  call. On a 503 the companion drops the audio from memory. It reports the
-  failure to HA only after SQLite saves the outcome and deletes the audio.
+  call. If HA returns 503, the companion drops the audio from memory. It
+  reports the failure to HA only after SQLite saves the outcome and deletes
+  the audio.
   It retries a failed write during cleanup. If the companion restarts before
   that write succeeds, the journal can still contain the original recording
   for same-ID recovery until expiry. If HA could not save the marker required
   to start transcription, it can accept that same recording again.
   The ID, audio and orientation must match. After a committed failure a new
   request needs a new recording.
+- During journal recovery, HA can recognize an unfinished request by the
+  same ID, recording and orientation. Only an HTTP 409 with
+  `X-Fraimic-Voice: recovering` tells the companion to wait. It resubmits
+  to HA after delays of 1, 2, 4 and 8 seconds within the existing finalize
+  budget. HA must reopen the journal before authorizing any work. A timeout
+  or an ordinary error never triggers these retries.
+  If recovery still needs more time, finalize returns an error to the frame.
+  The companion keeps the upload for a matching finalize until the original
+  ten-minute deadline. [Stock firmware does not retry finalize](firmware/voice.md#finalize-http-status-framing-and-failure-ordering).
+  Update both HA and the companion for this behavior.
 - An uncertain provider or command outcome is never invoked again for the same
   job ID. A later reconciliation can reuse a saved creation or return an uncertainty
   card. A failed initial request gets a short final error with no image URL, which

@@ -932,6 +932,54 @@ async def test_stalled_voice_write_defers_only_voice_during_reload(
         assert saved[other]["transfer"]["state"] == "failed"
 
 
+async def test_only_matching_pending_recording_gets_recovery_signal(
+    hass: HomeAssistant, backend_entry: Any, hass_client_no_auth: Any,
+) -> None:
+    entry, _ = backend_entry
+    voice = entry.runtime_data.backend.voice
+    client = await hass_client_no_auth()
+    ident, audio = "a" * 32, audio_fixture()
+    voice.jobs[ident] = {
+        "state": "accepted", "created": dt_util.utcnow().timestamp(),
+        "hash": hashlib.sha256(audio).hexdigest(), "orientation": "portrait",
+    }
+    await voice._save()
+    headers = {"Authorization": f"Bearer {entry.options[CONF_BACKEND_TOKEN]}",
+               "X-Fraimic-Job": ident, "X-Fraimic-Orientation": "portrait"}
+    url = "/api/fraimic/backend/voice"
+    with (
+        patch("custom_components.fraimic.backend_voice.SHUTDOWN_TIMEOUT", 0.01),
+        patch("custom_components.fraimic.async_register_panel"),
+        patch("custom_components.fraimic._async_warm_catalogs"),
+        patch("custom_components.fraimic.async_start_sweep", return_value=lambda: None),
+        patch.object(VoiceJobs, "_voice", return_value=VoiceSettings(mode="fraimic")),
+        patch.object(VoiceJobs, "_transcribe") as stt,
+    ):
+        async with voice._write_lock:
+            assert await hass.config_entries.async_reload(entry.entry_id)
+            replacement = entry.runtime_data.backend.voice
+            assert not replacement.ready
+            for changed, data in (
+                ({"X-Fraimic-Job": "b" * 32}, audio),
+                ({"X-Fraimic-Orientation": "landscape"}, audio),
+                ({}, audio[:-1] + b"1"),
+            ):
+                refused = await client.post(url, headers={**headers, **changed}, data=data)
+                assert refused.status == 503
+                assert "X-Fraimic-Voice" not in refused.headers
+            waiting = await client.post(url, headers=headers, data=audio)
+            assert waiting.status == 409
+            assert waiting.headers["X-Fraimic-Voice"] == "recovering"
+            assert "X-Fraimic-Forward" not in waiting.headers
+            assert not replacement.jobs
+        await asyncio.wait_for(replacement._opening, 2)
+        resumed = await client.post(url, headers=headers, data=audio)
+        assert resumed.status == 202
+        assert resumed.headers["X-Fraimic-Forward"] == "fraimic"
+        assert (await replacement.store.async_load())[ident]["state"] == "forwarded"
+        stt.assert_not_awaited()
+
+
 @pytest.mark.parametrize("retry_setup", [False, True])
 async def test_voice_outcome_survives_write_errors_during_reload(
     hass: HomeAssistant, backend_entry: Any, retry_setup: bool,

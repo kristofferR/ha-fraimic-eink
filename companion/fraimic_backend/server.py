@@ -31,6 +31,11 @@ VENDOR_URL = "https://origin.fraimic.com"
 _NO_USER = object()
 _LOGGER = logging.getLogger(__name__)
 TRANSFER_TIMEOUT = 6  # Allow SQLite's five-second busy timeout.
+VOICE_RECOVERY_DELAYS = (1, 2, 4, 8)  # Part of the existing 480-second finalize budget.
+
+
+class _VoiceNotDispatched(Exception):
+    """The journal is still recovering or the recording is no longer active."""
 
 
 def response(body: object, status: int = 200) -> web.Response:
@@ -367,9 +372,11 @@ class Backend:
             if job.orientation is not None and job.orientation != orientation:
                 raise web.HTTPConflict(reason="orientation_changed")
             job.orientation = orientation
-            if job.state == "uploaded":
+            if job.state == "uploaded" and job.id not in self.tasks:
+                # A failed or interrupted save must not leave a job processing
+                # without a worker. On restart SQLite resumes either state.
+                await self._save(replace(job, state="processing"))
                 job.state = "processing"
-                await self._save(job)
                 processing = asyncio.create_task(self._process(device, job))
                 self.tasks[job.id] = processing
                 processing.add_done_callback(lambda _: self.tasks.pop(job.id, None))
@@ -405,6 +412,17 @@ class Backend:
         except asyncio.CancelledError:
             # Retain the same identity for reconciliation after listener restart.
             raise
+        except _VoiceNotDispatched:
+            async with self.lock:
+                if job.state != "processing":
+                    return
+                if job.expires <= self.clock():
+                    await self._end_job(job, "expired")
+                else:
+                    # The original recording can still reconcile under the same
+                    # ID and deadline. No provider was authorized by this reply.
+                    job.state = "uploaded"
+                    await self._save_outcome(job)
         except Exception:
             async with self.lock:
                 if job.state not in TERMINAL:
@@ -415,13 +433,28 @@ class Backend:
         headers = {"Authorization": f"Bearer {device.bridge_token}",
                    "X-Fraimic-Job": job.id, "X-Fraimic-Orientation": job.orientation or "portrait",
                    "Content-Type": "audio/wav"}
-        async with self.session.post(f"{origin(device.ha_url)}/api/fraimic/backend/voice",
-                                     data=job.audio, headers=headers, allow_redirects=False) as reply:
-            forward = reply.status == 202 and reply.headers.get("X-Fraimic-Forward") == "fraimic"
-            if not forward:
-                if reply.status != 200:
+
+        def check_active() -> None:
+            if job.state != "processing" or job.expires <= self.clock():
+                raise _VoiceNotDispatched
+
+        delays = iter(VOICE_RECOVERY_DELAYS)
+        while True:
+            check_active()
+            async with self.session.post(f"{origin(device.ha_url)}/api/fraimic/backend/voice",
+                                         data=job.audio, headers=headers, allow_redirects=False) as reply:
+                if reply.status == 200:
+                    return await self._read_panel(reply, device)
+                if reply.status == 202 and reply.headers.get("X-Fraimic-Forward") == "fraimic":
+                    break
+                # Never retry an ordinary error, timeout or ambiguous provider outcome.
+                if reply.status != 409 or reply.headers.get("X-Fraimic-Voice") != "recovering":
                     raise ValueError("HA voice failed")
-                return await self._read_panel(reply, device)
+            delay = next(delays, None)
+            if delay is None or self.clock() + delay >= job.expires:
+                raise _VoiceNotDispatched
+            await asyncio.sleep(delay)
+        check_active()  # Cancellation or expiry can race the forwarding reply.
         return await self._vendor_voice(device, job)
 
     @staticmethod

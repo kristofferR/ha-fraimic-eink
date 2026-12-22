@@ -6,6 +6,7 @@ import threading
 import wave
 from dataclasses import replace
 from pathlib import Path
+from unittest.mock import AsyncMock, patch
 
 import aiohttp
 import pytest
@@ -613,6 +614,93 @@ async def test_companion_calls_narrow_ha_bridge_with_original_audio(tmp_path):
             path = "/panel/" + (await reply.json())["presigned_url"].rsplit("/", 1)[-1]
             assert await (await frame.get(path)).read() == PANEL
             assert seen == [signed["key"]]
+
+
+@pytest.mark.parametrize("result", ["recovered", "paused", "refused", "unmarked"])
+async def test_voice_recovery_requires_explicit_pause_and_keeps_original_expiry(tmp_path, monkeypatch, result):
+    calls = []
+    paused = True
+
+    async def voice(request):
+        assert await request.read() == wav()
+        calls.append(request.headers["X-Fraimic-Job"])
+        if not paused or (result == "recovered" and len(calls) > 1):
+            return web.Response(body=PANEL)
+        if result == "unmarked":
+            return web.Response(status=409)
+        code = 503 if result == "refused" else 409
+        return web.Response(status=code, headers={"X-Fraimic-Voice": "recovering"})
+
+    monkeypatch.setattr("fraimic_backend.server.VOICE_RECOVERY_DELAYS", (0,))
+    ha = web.Application(client_max_size=MAX_AUDIO)
+    ha.router.add_post("/api/fraimic/backend/voice", voice)
+    async with TestServer(ha) as server:
+        device = replace(DEVICE, ha_url=str(server.make_url("/")))
+        path = tmp_path / "voice.sqlite3"
+        backend = Backend([device], "https://frame.example", path)
+        async with TestClient(TestServer(create_app(backend))) as frame:
+            signed = await presign(frame)
+            assert (await upload(frame, signed)).status == 200
+            ident = signed["key"]
+            expires = backend.jobs[ident].expires
+            reply = await finalize(frame, signed)
+            saved = (await asyncio.to_thread(backend.store.load))[0][ident]
+            if result in {"refused", "unmarked"}:
+                assert reply.status == 503
+                assert calls == [ident]
+                assert saved.state == "uncertain"
+                assert not saved.audio
+                return
+            assert calls == [ident, ident]
+            if result == "recovered":
+                assert reply.status == 200
+                assert saved.asset == PANEL
+                assert not saved.audio
+                return
+            assert reply.status == 503
+            assert saved.state == "uploaded"
+            assert saved.expires == expires
+            assert saved.audio == wav()
+        paused = False
+        restarted = Backend([device], "https://frame.example", path)
+        async with TestClient(TestServer(create_app(restarted))) as frame:
+            assert (await finalize(frame, signed, orientation="portrait")).status == 409
+            with patch.object(restarted.store, "save", side_effect=OSError("Storage unavailable")):
+                assert (await finalize(frame, signed)).status == 503
+                assert restarted.jobs[ident].state == "uploaded"
+            assert (await finalize(frame, signed)).status == 200
+            assert calls == [ident] * 3
+            assert not restarted.jobs[ident].audio
+
+
+@pytest.mark.parametrize("end", ["cancelled", "expired"])
+async def test_late_forward_authorization_cannot_send_an_ended_recording(service, monkeypatch, end):
+    backend, frame, now, _ = service
+    vendor = AsyncMock(return_value=PANEL)
+    monkeypatch.setattr(backend, "_vendor_voice", vendor)
+    backend.process_voice = backend._ha_voice
+
+    async def voice(request):
+        await request.read()
+        ident = request.headers["X-Fraimic-Job"]
+        if end == "expired":
+            now[0] = backend.jobs[ident].expires
+        else:
+            reply = await frame.post("/bridge/cancel", json={"job_id": ident}, headers=AUTH)
+            assert reply.status == 200
+        return web.Response(status=202, headers={"X-Fraimic-Forward": "fraimic"})
+
+    ha = web.Application()
+    ha.router.add_post("/api/fraimic/backend/voice", voice)
+    async with TestServer(ha) as server:
+        backend.devices[DEVICE.id] = replace(DEVICE, ha_url=str(server.make_url("/")))
+        signed = await presign(frame)
+        assert (await upload(frame, signed)).status == 200
+        assert (await finalize(frame, signed)).status == 503
+        job = backend.jobs[signed["key"]]
+        assert job.state == end
+        assert not job.audio
+        vendor.assert_not_awaited()
 
 
 async def test_abandoned_ready_voice_releases_window_but_late_fetch_waits(service):
