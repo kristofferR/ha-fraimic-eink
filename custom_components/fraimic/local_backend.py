@@ -9,6 +9,7 @@ import hmac
 import json
 import time
 import uuid
+from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
@@ -180,10 +181,13 @@ class LocalBackend:
                 if deadline is not None and deadline <= time.time() + 30:
                     deadline = int(time.time() + 60)
                 await self.async_schedule(deadline)
-            base = self._overlay_base()
-            self.status = await self.request(
-                "GET", "/bridge/state", job_id=base[0] if base else (self.preview or {}).get("job"),
-            )
+            status = await self._async_recover_overlay()
+            if status is None:
+                base = self._overlay_base()
+                status = await self.request(
+                    "GET", "/bridge/state", job_id=base[0] if base else (self.preview or {}).get("job"),
+                )
+            self.status = status
             if self.voice is not None:
                 if not self.voice.closed:
                     self.voice.remember_transfers(self.status.get("jobs") or [])
@@ -207,6 +211,52 @@ class LocalBackend:
         if controller is None or not controller.submitted_hash or not controller.submitted_job:
             return None
         return controller.submitted_job, controller.submitted_hash
+
+    async def _async_recover_overlay(self, *, upload_lock_held: bool = False) -> dict[str, Any] | None:
+        """Resolve an older save on the first poll or refresh, never during frame setup."""
+        runtime = self.entry.runtime_data
+        controller = runtime.temporary_overlays
+        if controller is None or controller.legacy_jobs is None:
+            return None
+        candidates, digest = controller.legacy_jobs, controller.submitted_hash
+        preview = self.preview
+        status = None
+        verified = None
+        superseded = False
+        for ident in candidates or (None,):
+            status = await self.request("GET", "/bridge/state", job_id=ident)
+            if not isinstance(status.get("jobs"), list):
+                raise BackendUnavailable("The local backend returned incomplete artwork history")
+            if ident is None:
+                break
+            if self._overlay_superseded(status, (ident, digest)):
+                superseded = True
+                break
+            archived = status.get("archived_art")
+            if isinstance(archived, dict) and (archived.get("job_id"), archived.get("content_hash")) == (ident, digest):
+                verified = ident
+                break
+            if any(job.get("kind") == "art" and job.get("job_id") == ident
+                   and job.get("content_hash") == digest for job in status.get("jobs") or []):
+                verified = ident
+                break
+
+        async with nullcontext() if upload_lock_held else runtime.upload_lock:
+            if self.voice is None or self.voice.closed:
+                raise BackendUnavailable("Local backend unloaded during recovery")
+            if (controller is not runtime.temporary_overlays or controller.legacy_jobs is not candidates
+                or self.preview is not preview):
+                if upload_lock_held:
+                    raise BackendUnavailable("Artwork changed during overlay recovery")
+                return None  # A newer handoff won while the poll was in flight.
+            if verified:
+                await controller.async_restore_job(verified)
+            elif superseded and upload_lock_held:
+                raise BackendOverlaySuperseded("A voice transfer replaced this artwork")
+            else:
+                # Never refresh a legacy composition without a verified base.
+                await controller.async_invalidate(upload_lock_held=True)
+        return status
 
     @staticmethod
     def _overlay_superseded(status: dict[str, Any], base: tuple[str, str]) -> bool:
@@ -336,6 +386,11 @@ class LocalBackend:
                             title: str | None = None, preview_png: bytes | None = None,
                             source: dict[str, Any] | None = None, overlay_refresh: bool = False) -> str:
         """Persist the request identity before sending and return the accepted job ID."""
+        if overlay_refresh:
+            await self._async_recover_overlay(upload_lock_held=True)
+            controller = self.entry.runtime_data.temporary_overlays
+            if controller is None or controller.base is None or controller.legacy_jobs is not None:
+                raise HomeAssistantError("Could not verify the previous artwork. Send a picture first.")
         overlay_base = self._overlay_base() if overlay_refresh else None
         digest = hashlib.sha256(packed).hexdigest()
         pending_expiry = self.pending.get("expires_at") if self.pending is not None else None

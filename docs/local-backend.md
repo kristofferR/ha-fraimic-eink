@@ -311,10 +311,17 @@ must preserve this directory.
   preview if its HA timestamp predates the recording's admission to HA.
 - HA saves the clean artwork, accepted job ID and submitted content hash
   together. An interrupted preview save no longer changes which picture
-  the overlays belong to. For older saves, HA can recover the ID from the
-  delivery journal when the hash matches, or from the last accepted preview
-  if a later request failed. When moving a queued LAN picture to the
-  companion, HA uses the clean picture's hash for the first refresh.
+  the overlays belong to. For older saves, HA checks the delivery journal
+  for a matching hash and evidence of acceptance. If a later request failed
+  or the preview is ambiguous, the first poll or refresh checks the pending
+  and preview IDs against the companion. An outage leaves recovery pending.
+  If no matching record remains, HA releases playback and skips the refresh.
+  Send the picture again to use overlays on it.
+- When migrating a queued LAN composition, HA sends the clean picture to
+  avoid including expired overlays. Before clearing the queue, HA saves
+  and verifies the accepted ID, clean content hash, queue token and pending
+  refresh together. After an interruption the token lets HA finish clearing
+  the queue without sending the old composition again.
 - When the companion serves a voice file after serving that picture, HA
   clears the matching overlay base. An in-progress refresh releases playback
   if the picture disappears while it waits. Each refresh sends the picture's
@@ -335,8 +342,11 @@ must preserve this directory.
   frame in SQLite. These contain the latest completed artwork transfer's
   ID, hash and time, and the latest completed voice transfer's time alone.
   Each newer transfer of the same kind replaces the previous record during
-  cleanup. This lets the companion report `superseded_art` and reject stale
-  refreshes after an extended HA outage. The records contain no tickets,
+  cleanup. For a matching requested ID, the companion reports
+  `superseded_art` if a voice transfer followed the artwork, or
+  `archived_art` if the artwork has left the job list and no later voice
+  transfer is recorded. Both include the ID and content hash. The companion
+  also rejects a mismatched hash after cleanup. The records contain no tickets,
   audio, transcripts or images. Transfers already purged before the upgrade
   cannot be reconstructed.
 - An uncertain provider or command outcome is never invoked again for the same

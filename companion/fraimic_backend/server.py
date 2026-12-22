@@ -659,6 +659,10 @@ class Backend:
                     "device": telemetry, "jobs": [j.status() for j in recent]}
             if preview and (digest := self._superseded_hash(device, preview)):
                 body["superseded_art"] = {"job_id": preview, "content_hash": digest}
+            elif preview and preview not in self.jobs:
+                archived = self._archived.get((device.id, "art"))
+                if archived is not None and archived.art_id == preview:
+                    body["archived_art"] = {"job_id": preview, "content_hash": archived.art_hash}
             try:
                 return response(body)
             except ValueError:
@@ -698,6 +702,10 @@ class Backend:
                 base_hash = request.headers.get("X-Fraimic-Overlay-Hash")
                 if base is not None and (base.device != device.id or base.kind != "art"
                     or base.state == "transferring" or base.content_hash != base_hash):
+                    raise web.HTTPConflict(reason="overlay_base_changed")
+                archived = self._archived.get((device.id, "art"))
+                if (base is None and archived is not None and archived.art_id == base_id
+                    and archived.art_hash != base_hash):
                     raise web.HTTPConflict(reason="overlay_base_changed")
                 if base_hash and self._superseded_hash(device, base_id) == base_hash:
                     raise web.HTTPPreconditionFailed(reason="overlay_superseded")

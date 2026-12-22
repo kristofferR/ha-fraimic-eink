@@ -202,8 +202,13 @@ async def test_overlay_transfer_order_survives_cleanup_and_restart(tmp_path, voi
         assert state["jobs"] == []
         expected = {"job_id": art, "content_hash": digest} if voice_later else None
         assert state.get("superseded_art") == expected
+        assert state.get("archived_art") == (None if voice_later else {"job_id": art, "content_hash": digest})
+        other = await (await client.get("/bridge/state", headers={**AUTH, "X-Fraimic-Job": "d" * 32})).json()
+        assert "archived_art" not in other and "superseded_art" not in other
         update = {**AUTH, "X-Fraimic-Job": "b" * 32,
                   "X-Fraimic-Overlay-Job": art, "X-Fraimic-Overlay-Hash": digest}
+        mismatch = {**update, "X-Fraimic-Overlay-Hash": "e" * 64}
+        assert (await client.post("/bridge/delivery", headers=mismatch, data=PANEL)).status == 409
         reply = await client.post("/bridge/delivery", headers=update, data=PANEL)
         assert reply.status == (412 if voice_later else 200)
 

@@ -237,7 +237,9 @@ async def test_invalidation_while_refresh_waits_releases_playback(
     assert not overlays.dirty and not overlays.holds_playback
 
 
-@pytest.mark.parametrize("history", ["missed_preview", "legacy_pending", "legacy_rejected"])
+@pytest.mark.parametrize("history", [
+    "missed_preview", "legacy_pending", "legacy_rejected", "legacy_same_pixels",
+])
 async def test_overlay_identity_survives_interrupted_delivery(
     hass: HomeAssistant, backend_entry: Any, history: str,
 ) -> None:
@@ -252,11 +254,15 @@ async def test_overlay_identity_survives_interrupted_delivery(
     store = runtime.temporary_overlays._store
     saved = await store.async_load()
     assert (saved["submitted_job"], saved["submitted_hash"]) == (current, digest)
-    if history == "legacy_rejected":
+    rejected = history in ("legacy_rejected", "legacy_same_pixels")
+    if rejected:
         await backend.async_resume_delivery()
+        backend.pending["expires_at"] = 0
+        data = runtime.temporary_overlays.base[0] if history == "legacy_same_pixels" else b"\x22" * 960_000
         with patch.object(backend, "request", side_effect=BackendUnavailable), pytest.raises(BackendUnavailable):
-            await backend.async_deliver(b"\x22" * 960_000)
+            await backend.async_deliver(data)
         assert backend.pending["id"] != current
+        assert (backend.pending["hash"] == digest) == (history == "legacy_same_pixels")
     if history.startswith("legacy"):
         del saved["submitted_job"]
         await store.async_save(saved)
@@ -264,11 +270,13 @@ async def test_overlay_identity_survives_interrupted_delivery(
     runtime.backend = restored = LocalBackend(hass, entry)
     await restored.async_setup()
     assert restored.preview is not None
-    assert restored.preview["job"] == (current if history == "legacy_rejected" else "a" * 32)
+    assert restored.preview["job"] == (current if rejected else "a" * 32)
     runtime.temporary_overlays = overlays = TemporaryOverlays(hass, entry)
     await overlays.async_setup()
+    request.return_value = {"jobs": [{"job_id": current, "kind": "art", "content_hash": digest}]}
     await restored.async_status()
     request.assert_awaited_with("GET", "/bridge/state", job_id=current)
+    assert (await store.async_load())["submitted_job"] == current
     if history.startswith("legacy"):
         request.return_value = {"jobs": [], "superseded_art": {"job_id": current, "content_hash": digest}}
         await restored.async_status()
@@ -277,6 +285,44 @@ async def test_overlay_identity_survives_interrupted_delivery(
         assert (await overlays.async_refresh())["backend_queued"]
         delivery = next(call for call in reversed(request.await_args_list) if call.args[0] == "POST")
         assert delivery.kwargs["overlay_base"] == (current, digest)
+
+
+@pytest.mark.parametrize("matching", [True, False])
+async def test_legacy_preview_needs_content_evidence_before_refresh(
+    hass: HomeAssistant, backend_entry: Any, matching: bool,
+) -> None:
+    entry, request = backend_entry
+    runtime = entry.runtime_data
+    backend = runtime.backend
+    assert (await async_render_and_upload(hass, entry, image_fixture()))["backend_queued"]
+    store = runtime.temporary_overlays._store
+    saved = await store.async_load()
+    previous = saved.pop("submitted_job")
+    await store.async_save(saved)
+    # A later accepted preview can survive without its overlay record, and
+    # another failed request can overwrite the delivery journal's pending ID.
+    preview = previous if matching else "b" * 32
+    backend.set_preview(preview, None, title="Last handoff")
+    backend.pending = {"id": "c" * 32, "hash": "different"}
+    runtime.temporary_overlays = overlays = TemporaryOverlays(hass, entry)
+    await overlays.async_setup()
+    with patch.object(backend, "request", side_effect=BackendUnavailable), pytest.raises(BackendUnavailable):
+        await overlays.async_refresh(apply_settings=True)
+    assert overlays.base is not None and "submitted_job" not in await store.async_load()
+    request.reset_mock()
+    digest = saved["submitted_hash"]
+    request.return_value = {"jobs": [], "archived_art": {
+        "job_id": preview, "content_hash": digest if matching else "other pixels",
+    }}
+    if matching:
+        assert (await overlays.async_refresh())["backend_queued"]
+        post = next(call for call in request.await_args_list if call.args[0] == "POST")
+        assert post.kwargs["overlay_base"] == (previous, digest)
+    else:
+        with pytest.raises(HomeAssistantError, match="verify the previous artwork"):
+            await overlays.async_refresh()
+        request.assert_awaited_once_with("GET", "/bridge/state", job_id=preview)
+        assert overlays.base is None and not overlays.holds_playback
 
 
 @pytest.mark.parametrize("handoff", [
@@ -630,6 +676,47 @@ async def test_voice_hold_prevents_queue_send_and_releases_on_failure(
             await task
     assert not entry.runtime_data.scheduler.external_upload_active
     assert overlays.base == old_base
+
+
+@pytest.mark.parametrize("interrupted", ["refresh_save", "dequeue"])
+async def test_migrating_composition_survives_interrupted_handoff(
+    hass: HomeAssistant, backend_entry: Any, interrupted: str,
+) -> None:
+    entry, request = backend_entry
+    runtime = entry.runtime_data
+    overlays, queue = runtime.temporary_overlays, runtime.send_queue
+    clean, composed = b"\x11" * 960_000, b"\x22" * 960_000
+    digest = hashlib.sha256(composed).hexdigest()
+    await overlays.async_accept((clean, image_fixture(), "none"), None, "LAN", True, overlays.signature(), digest)
+    await queue._async_queue(composed, None, "none", "LAN", digest, "manual")
+    queue.shutdown()
+    request.reset_mock()
+    if interrupted == "refresh_save":
+        # Store logs WriteError and returns normally.
+        with (
+            patch.object(overlays._store, "_async_write_data", side_effect=WriteError("full")),
+            pytest.raises(BackendUnavailable),
+        ):
+            await queue.async_setup()
+    else:
+        with (
+            patch.object(queue, "_async_clear", side_effect=asyncio.CancelledError),
+            pytest.raises(asyncio.CancelledError),
+        ):
+            await queue.async_setup()
+    assert (await queue._store.async_load())["pending"]
+    runtime.temporary_overlays = restored = TemporaryOverlays(hass, entry)
+    await restored.async_setup()
+    await queue.async_setup()
+    posts = [call for call in request.await_args_list if call.args[0] == "POST"]
+    assert len(posts) == (2 if interrupted == "refresh_save" else 1)
+    assert all(call.kwargs["data"] == clean for call in posts)
+    assert {call.kwargs["job_id"] for call in posts} == {restored.submitted_job}
+    assert queue.pending is None and (await queue._store.async_load())["pending"] is None
+    saved = await restored._store.async_load()
+    assert saved is not None
+    assert saved["dirty"] and saved["submitted_job"] == restored.submitted_job
+    assert saved["submitted_hash"] == hashlib.sha256(clean).hexdigest()
 
 
 async def test_migrated_backend_delivery_holds_overdue_playback_after_startup(

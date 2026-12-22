@@ -14,6 +14,8 @@ from conftest import load
 @pytest.fixture
 def send_queue_module(monkeypatch: pytest.MonkeyPatch):
     """Load send_queue with its Home Assistant event surface stubbed."""
+    if "aiohttp" not in sys.modules:
+        monkeypatch.setitem(sys.modules, "aiohttp", types.ModuleType("aiohttp"))
     homeassistant = types.ModuleType("homeassistant")
     homeassistant.__path__ = []
     ha_const = types.ModuleType("homeassistant.const")
@@ -139,7 +141,7 @@ def test_backend_migration_preserves_one_shot_until_acceptance(send_queue_module
         runtime_data=types.SimpleNamespace(backend=backend, cloud=None),
     )
     queue = module.FraimicSendQueue(Hass(), entry)
-    pending = {"title": "One-shot", "queued_at": module.time.time(), "content_hash": "pending"}
+    pending = {"title": "One-shot", "queued_at": module.time.time(), "content_hash": "pending", "token": 123}
     controller = types.SimpleNamespace(
         base=(b"\x12" * 4, None, "none"), submitted_hash="pending", async_mark_dirty=AsyncMock(),
     )
@@ -162,7 +164,7 @@ def test_backend_migration_preserves_one_shot_until_acceptance(send_queue_module
         queue._store.async_save.assert_awaited_once_with({"pending": None})
     backend.async_deliver.assert_awaited_once_with((b"\x12" if composition else b"\x11") * 4)
     if composition:
-        controller.async_mark_dirty.assert_awaited_once_with(clean_job=None if fails else "a" * 32)
+        controller.async_mark_dirty.assert_awaited_once_with(clean_job=None if fails else "a" * 32, queue_token=123)
 
 
 def test_discard_clears_superseded_pending_send(send_queue_module) -> None:
