@@ -86,6 +86,8 @@ class VoiceJobs:
         self.tasks: dict[str, asyncio.Task[bytes]] = {}
         self.lock = asyncio.Lock()
         self._write_lock = asyncio.Lock()
+        self._history_write: asyncio.Task[None] | None = None
+        self._history_pending = False
 
     async def async_setup(self) -> None:
         self.jobs = await self.store.async_load() or {}
@@ -104,7 +106,8 @@ class VoiceJobs:
                     if image_id and job.get("library_image") != image_id:
                         job["library_image"] = image_id
                         self._dirty = True
-            await self.async_remember_transfers(reports)
+            self._record_transfers(reports)
+            await self._flush_changes()
             del pending[self.entry.entry_id]
 
     def _manager(self) -> AiArtManager:
@@ -135,25 +138,31 @@ class VoiceJobs:
     async def _drain(self) -> None:
         async with self.lock:
             async with self._write_lock:
-                for task in self.tasks.values():
+                workers = list(self.tasks.values())
+                for task in workers:
                     task.cancel()
-            await self._flush_changes()
-            if self._dirty:
-                # Never block unload or hand off recordings and transcripts.
-                pending = self.hass.data[DOMAIN].setdefault(DATA_PENDING_TRANSFERS, {})
-                reports = [
-                    {"job_id": ident, **job["transfer"]}
-                    for ident, job in self.jobs.items() if "transfer" in job
-                ]
-                # A cancelled or refused dispatch may need to undo a marker
-                # that reached disk before HA authorized the call.
-                states = {
-                    ident: (job["state"], job.get("outcome"), job.get("library_image"))
-                    for ident, job in self.jobs.items()
-                    if job["state"] in {"ready", "failed", "accepted"}
-                }
-                # A cancelled setup may not yet have replayed its predecessor.
-                pending.setdefault(self.entry.entry_id, (reports, states))
+        # A worker may still undo a verified marker before it exits. Let it
+        # finish outside both locks before deciding which state to preserve.
+        await asyncio.gather(*workers, return_exceptions=True)
+        if self._history_write is not None:
+            await self._history_write
+        await self._flush_changes()
+        if self._dirty:
+            # Never block unload or hand off recordings and transcripts.
+            pending = self.hass.data[DOMAIN].setdefault(DATA_PENDING_TRANSFERS, {})
+            reports = [
+                {"job_id": ident, **job["transfer"]}
+                for ident, job in self.jobs.items() if "transfer" in job
+            ]
+            # A cancelled or refused dispatch may need to undo a marker
+            # that reached disk before HA authorized the call.
+            states = {
+                ident: (job["state"], job.get("outcome"), job.get("library_image"))
+                for ident, job in self.jobs.items()
+                if job["state"] in {"ready", "failed", "accepted"}
+            }
+            # A cancelled setup may not yet have replayed its predecessor.
+            pending.setdefault(self.entry.entry_id, (reports, states))
 
     def _record_state(self, job: dict[str, Any], state: str, outcome: str | None = None) -> None:
         """Record an outcome before shutdown can cancel a worker waiting for the lock."""
@@ -167,7 +176,7 @@ class VoiceJobs:
         self._dirty = True
 
     async def _save(self, ident: str | None = None, **changes: object) -> None:
-        previous = self.jobs.get(ident, {}).get("state") if ident is not None else None
+        previous = self.jobs[ident]["state"] if ident is not None else None
         # HA cancels entry tasks on unload. Keep the lock with the actual
         # writer, since cancelling its caller cannot stop an executor write.
         cancelled = asyncio.Event()
@@ -182,15 +191,18 @@ class VoiceJobs:
             if previous is not None and ident is not None and write.done():
                 self._record_state(self.jobs[ident], previous)
             raise
-        if ident is not None and self._stopping():
-            # Shutdown began during the write. No call has started yet.
-            if previous is not None:
-                self._record_state(self.jobs[ident], previous)
-                await self._flush_changes()
+        if ident is not None and not self._can_dispatch(ident):
+            # Shutdown or a terminal report arrived during the write.
+            assert previous is not None
+            self._record_state(self.jobs[ident], previous)
+            await self._flush_changes()
             raise HomeAssistantError("Voice processing stopped")
 
-    def _stopping(self) -> bool:
-        return self.closed or self.hass.state not in (CoreState.starting, CoreState.running)
+    def _can_dispatch(self, ident: str) -> bool:
+        return (
+            not self.closed and self.hass.state in (CoreState.starting, CoreState.running)
+            and "transfer" not in self.jobs[ident]
+        )
 
     async def _write(
         self, ident: str | None, changes: dict[str, object], cancelled: asyncio.Event,
@@ -204,9 +216,9 @@ class VoiceJobs:
             if ident is not None:
                 if cancelled.is_set():
                     return
-                if self._stopping():
+                if not self._can_dispatch(ident):
                     raise HomeAssistantError("Voice processing stopped")
-                snapshot.setdefault(ident, {}).update(changes)
+                snapshot[ident].update(changes)
             deferred = self.hass.state is CoreState.stopping
             await self.store.async_save(snapshot)
             if deferred:
@@ -214,10 +226,10 @@ class VoiceJobs:
                 return
             if await self.store.async_load() != snapshot:
                 raise HomeAssistantError("Could not persist the voice journal")
-            if ident is not None and not cancelled.is_set() and not self._stopping():
+            if ident is not None and not cancelled.is_set() and self._can_dispatch(ident):
                 # Publish the dispatch only after verification. A poll may
                 # have added a transfer report while the write was in flight.
-                self.jobs.setdefault(ident, {}).update(changes)
+                self.jobs[ident].update(changes)
             # A cancellation or a worker finishing during I/O needs a new snapshot.
             self._dirty = self.jobs != snapshot
 
@@ -229,28 +241,43 @@ class VoiceJobs:
             except (HomeAssistantError, OSError):
                 _LOGGER.warning("Voice history changes are only in memory until storage recovers")
 
-    async def async_remember_transfers(self, reports: list[dict[str, Any]]) -> None:
-        """Keep the outcome with the voice request when it leaves the eight-job snapshot."""
-        async with self.lock:
-            if self.closed:
-                return  # The poll finished after unload.
-            for report in reports:
-                job = self.jobs.get(report.get("job_id", ""))
-                # The companion can finish while HA's journal is still at an
-                # earlier step. Never attach history to a replay tombstone.
-                if not job or job["state"] == "expired":
-                    continue
-                served = report.get("served_at")
-                if served is None and report.get("state") not in TERMINAL_TRANSFERS:
-                    continue
-                previous = job.get("transfer", {})
-                if previous.get("served_at") is not None:
-                    continue
-                transfer = {"state": report.get("state"), "served_at": served}
-                if transfer != previous:
-                    job["transfer"] = transfer
-                    self._dirty = True
+    def remember_transfers(self, reports: list[dict[str, Any]]) -> None:
+        """Capture a poll immediately without making playback wait for storage."""
+        if self.closed:
+            return
+        self._record_transfers(reports)
+        if not self._dirty:
+            return
+        self._history_pending = True
+        if self._history_write is None or self._history_write.done():
+            self._history_write = self.hass.async_create_background_task(
+                self._save_history(), "fraimic-voice-history"
+            )
+
+    async def _save_history(self) -> None:
+        # Coalesce polls during I/O. A failed write alone must not spin.
+        while self._history_pending:
+            self._history_pending = False
             await self._flush_changes()
+
+    def _record_transfers(self, reports: list[dict[str, Any]]) -> None:
+        """Merge on the event loop before the next eight-job snapshot can evict a report."""
+        for report in reports:
+            job = self.jobs.get(report.get("job_id", ""))
+            # The companion can finish while HA's journal is still at an
+            # earlier step. Never attach history to a replay tombstone.
+            if not job or job["state"] == "expired":
+                continue
+            served = report.get("served_at")
+            if served is None and report.get("state") not in TERMINAL_TRANSFERS:
+                continue
+            previous = job.get("transfer", {})
+            if previous.get("served_at") is not None:
+                continue
+            transfer = {"state": report.get("state"), "served_at": served}
+            if transfer != previous:
+                job["transfer"] = transfer
+                self._dirty = True
 
     async def _cleanup(self) -> None:
         now = time.time()
@@ -295,9 +322,18 @@ class VoiceJobs:
                 if self.tasks or (job is None and len(self.jobs) >= MAX_VOICE_JOBS):
                     raise HomeAssistantError("Voice capacity reached")
                 if job is None:
-                    await self._save(ident, created=time.time(), state="accepted",
-                                     hash=digest, orientation=orientation)
-                    job = self.jobs[ident]
+                    # A poll can report the job ended even during admission.
+                    # Only this handler can dispatch until it releases the lock.
+                    job = self.jobs[ident] = {
+                        "created": time.time(), "state": "accepted",
+                        "hash": digest, "orientation": orientation,
+                    }
+                    try:
+                        await self._save(ident)
+                    except BaseException:
+                        if "transfer" not in job:
+                            del self.jobs[ident]
+                        raise
                 if job["state"] == "expired":
                     raise HomeAssistantError("Voice job expired")
                 if job.get("outcome") == "failed" and not job.get("library_image"):
@@ -312,7 +348,7 @@ class VoiceJobs:
                     if controller is not None:
                         try:
                             await controller.async_invalidate()
-                            if self._stopping():
+                            if not self._can_dispatch(ident):
                                 raise HomeAssistantError("Voice processing stopped")
                         except (Exception, asyncio.CancelledError):
                             # No forwarding response has left HA yet.
@@ -414,11 +450,16 @@ class VoiceJobs:
         except asyncio.CancelledError:
             raise
         except Exception as err:
-            # Failure to save the recovery card cannot settle an earlier timeout.
-            uncertain = job.get("outcome") == "uncertain" or job["state"] in {
-                "generating", "command", "forwarded",
-            }
-            self._record_state(job, "failed", "uncertain" if uncertain else "failed")
+            if job["state"] == "accepted":
+                # No call started. Undo any unverified marker so the companion
+                # can resubmit the same recording if it still owns it.
+                self._dirty = True
+            else:
+                # Failure to save the recovery card cannot settle an earlier timeout.
+                uncertain = job.get("outcome") == "uncertain" or job["state"] in {
+                    "generating", "command", "forwarded",
+                }
+                self._record_state(job, "failed", "uncertain" if uncertain else "failed")
             async with self.lock:
                 await self._flush_changes()
             raise HomeAssistantError("Voice request failed; no automatic retry") from err

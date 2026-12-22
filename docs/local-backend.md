@@ -253,16 +253,19 @@ must preserve this directory.
   its provider task. HA unload cancels owned work; its journal prevents replay.
 - HA verifies a journal write before starting transcription, generating art,
   running an Assist command or telling the companion to forward a recording.
-  If storage fails or HA is stopping, the call does not start. A refused
-  forwarding write also leaves the current artwork and its overlays intact.
+  If storage fails, HA is stopping or the companion reports that the request
+  has ended, HA declines the call. A refused forwarding write also leaves
+  the current artwork and its overlays intact.
 - If the companion restarts during processing, it can resubmit the same job ID
   while it still holds the recording. HA checks the journal before allowing any
   call. On a 503 the companion drops the audio from memory. It reports the
   failure to HA only after SQLite saves the outcome and deletes the audio.
   It retries a failed write during cleanup. If the companion restarts before
   that write succeeds, the journal can still contain the original recording
-  for same-ID recovery until expiry. After a committed failure a new request
-  needs a new recording.
+  for same-ID recovery until expiry. If HA could not save the marker required
+  to start transcription, it can accept that same recording again.
+  The ID, audio and orientation must match. After a committed failure a new
+  request needs a new recording.
 - An uncertain provider or command outcome is never invoked again for the same
   job ID. A later reconciliation can reuse a saved creation or return an uncertainty
   card. A failed initial request gets a short final error with no image URL, which
@@ -271,8 +274,10 @@ must preserve this directory.
   expires after seven days or its earlier composition deadline. Served assets
   remain available for up to three minutes for bounded retries. If a later
   retry breaks, the original transfer stays recorded as served, even across
-  restarts. Four interrupted attempts with no completed transfer mark the
-  job failed and release its panel bytes. Voice history saves observed
+  restarts. If the initial journal write fails or is cancelled before
+  streaming starts, the companion restores the previous attempt count
+  and render guard. Four interrupted streams with no completed transfer
+  mark the job failed and release its panel bytes. Voice history saves observed
   outcomes across reloads and after a request leaves the companion's
   eight-job snapshot. A recording awaiting same-ID recovery shows Working.
   If the companion ends a request while HA still has an earlier processing
@@ -285,10 +290,13 @@ must preserve this directory.
   new requests. A failed cleanup write does not block frame setup or retrieval
   of unexpired results. Expired results stay inaccessible even if deleting
   the file has to wait until the next cleanup. HA saves the private journal
-  atomically and reads it back to check the write. Pending history changes
-  are retried on the next poll or cleanup. Unload waits up to 15 seconds for
-  voice journal writes. If one is still running, HA retries setup for that
-  frame until the old writer finishes, protecting the journal from stale data.
+  atomically and reads it back to check the write. A poll updates history
+  in memory and saves it in the background so playback can continue during
+  slow writes. Updates that arrive during a write are saved together as
+  soon as it finishes. A later poll or cleanup retries any failed save.
+  Unload waits up to 15 seconds for voice journal writes. If one is still
+  running, HA retries setup for that frame until the old writer finishes,
+  protecting the journal from stale data.
   Once a library image is saved, a failed rendering or completion status
   write does not prevent HA from rendering and returning the panel file.
   If storage still fails during reload, HA passes unsaved completion and transfer

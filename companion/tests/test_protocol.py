@@ -12,7 +12,7 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer, make_mocked_request
 
-from fraimic_backend.model import Device, MAX_AUDIO, validate_wav
+from fraimic_backend.model import Device, MAX_AUDIO, MAX_PANEL_ATTEMPTS, validate_wav
 from fraimic_backend.server import Backend, create_app, create_bridge_app
 
 DEVICE = Device("large", "fixture-device-key", "fixture-user", "bridge-secret-" * 4,
@@ -344,33 +344,50 @@ async def test_disconnected_finalize_waiter_does_not_cancel_work(service):
     assert reply.status == 200
 
 
-async def test_disconnect_while_recording_transfer_still_allows_retry(service, monkeypatch):
+@pytest.mark.parametrize("interrupt", ["disconnect", "repeated", "storage"])
+async def test_interrupted_initial_write_preserves_last_attempt(service, monkeypatch, interrupt):
     backend, client, _, _ = service
     ident = "e" * 32
     await client.post("/bridge/delivery", headers={**AUTH, "X-Fraimic-Job": ident}, data=PANEL)
     job = backend.jobs[ident]
+    job.attempts = MAX_PANEL_ATTEMPTS - 1
+    previous_busy = job.busy_until
+    await backend._save(job)
     save, loop = backend.store.save, asyncio.get_running_loop()
     started, release = asyncio.Event(), threading.Event()
 
     def delayed_save(record):
         snapshot = replace(record)
         if snapshot.state == "transferring":
+            if interrupt == "storage":
+                raise OSError("journal unavailable")
             loop.call_soon_threadsafe(started.set)
             assert release.wait(5)
         save(snapshot)
 
-    monkeypatch.setattr(backend.store, "save", delayed_save)
     request = make_mocked_request("GET", "/panel", match_info={"ticket": job.asset_ticket})
-    handler = asyncio.create_task(backend.panel(request))
-    await asyncio.wait_for(started.wait(), 5)
-    handler.cancel()
-    await asyncio.sleep(0)
-    release.set()
-    with pytest.raises(asyncio.CancelledError):
-        await handler
-    assert job.state == "ready"
+    with monkeypatch.context() as patch:
+        patch.setattr(backend.store, "save", delayed_save)
+        if interrupt == "storage":
+            with pytest.raises(OSError):
+                await backend.panel(request)
+        else:
+            handler = asyncio.create_task(backend.panel(request))
+            try:
+                await asyncio.wait_for(started.wait(), 5)
+                for _ in range(3 if interrupt == "repeated" else 1):
+                    handler.cancel()
+                    await asyncio.sleep(0)
+                assert job.state == "transferring"  # The first save still owns the journal.
+            finally:
+                release.set()
+                await asyncio.gather(handler, return_exceptions=True)
+            assert handler.cancelled()
     persisted, _, _ = await asyncio.to_thread(backend.store.load)
-    assert persisted[ident].state == "ready"
+    for record in (job, persisted[ident]):
+        assert record.state == "ready" and record.asset == PANEL
+        assert record.attempts == MAX_PANEL_ATTEMPTS - 1
+        assert record.busy_until == previous_busy
     assert await (await client.get(f"/panel/{job.asset_ticket}")).read() == PANEL
 
 

@@ -168,6 +168,8 @@ async def test_failed_voice_write_before_dispatch(
         with patch.object(jobs.store, "_async_write_data", fail_dispatch), pytest.raises(HomeAssistantError):
             await jobs.async_process(ident, audio, "portrait")
         await entry.runtime_data.backend.async_status()  # Storage recovered.
+        if jobs._history_write is not None:
+            await jobs._history_write
         saved = (await jobs.store.async_load())[ident]
         assert jobs.jobs[ident] == saved
         if mode == "fraimic":
@@ -177,6 +179,17 @@ async def test_failed_voice_write_before_dispatch(
                 await jobs.async_process(ident, audio, "portrait")
             assert overlays.base is None
             assert (await jobs.store.async_load())[ident]["state"] == "forwarded"
+        elif stage == "transcribing":
+            assert saved["state"] == "accepted"
+            stt.assert_not_awaited()
+            generate.return_value = (image_fixture(), {"provider": "fake"})
+            result = await jobs.async_process(ident, audio, "portrait")
+            assert len(result) == 960_000
+            assert await jobs.async_process(ident, audio, "portrait") == result
+            stt.assert_awaited_once()
+            generate.assert_awaited_once()
+            command.assert_not_awaited()
+            return
         else:
             assert saved["state"] == saved["outcome"] == "failed"
             with pytest.raises(HomeAssistantError, match="already failed"):
@@ -218,6 +231,72 @@ async def test_ha_stopping_prevents_assist_dispatch(
         assert jobs.jobs[ident]["outcome"] == "failed"
     finally:
         hass.set_state(previous)
+
+
+@pytest.mark.parametrize("stage", ["accepted", "command", "forwarded"])
+async def test_terminal_report_during_journal_write_blocks_dispatch(
+    backend_entry: Any, stage: str,
+) -> None:
+    entry, request = backend_entry
+    backend = entry.runtime_data.backend
+    jobs = backend.voice
+    ident = "a" * 32
+    write = jobs.store._async_write_data
+
+    async def report_during_save(data: dict) -> None:
+        await write(data)
+        record = data["data"][ident]
+        if record["state"] == stage and "transfer" not in record:
+            request.return_value = {"jobs": [{"job_id": ident, "state": "uncertain"}]}
+            await backend.async_status()
+            request.return_value = {"jobs": []}
+            await backend.async_status()
+
+    mode = "fraimic" if stage == "forwarded" else "assist"
+    with (
+        patch.object(jobs.store, "_async_write_data", report_during_save),
+        patch.object(jobs, "_voice", return_value=VoiceSettings(mode=mode)),
+        patch.object(jobs, "_transcribe", return_value="Turn on the light") as stt,
+        patch.object(jobs, "_command") as command,
+        pytest.raises(HomeAssistantError),
+    ):
+        await asyncio.wait_for(jobs.async_process(ident, audio_fixture(), "portrait"), 3)
+    assert stt.await_count == (1 if stage == "command" else 0)
+    command.assert_not_awaited()
+    assert backend.job_status(ident)["state"] == "uncertain"
+
+
+async def test_shutdown_after_transcription_write_restores_accepted(
+    hass: HomeAssistant, backend_entry: Any,
+) -> None:
+    entry, _ = backend_entry
+    jobs = entry.runtime_data.backend.voice
+    ident = "c" * 32
+    committed = asyncio.Event()
+    write = jobs._write
+
+    async def signal_commit(key: str | None, changes: dict, cancelled: asyncio.Event) -> None:
+        if changes.get("state") == "transcribing":
+            await asyncio.sleep(0)  # The worker must be waiting for this task.
+        await write(key, changes, cancelled)
+        if changes.get("state") == "transcribing":
+            committed.set()
+
+    with (
+        patch.object(jobs, "_write", signal_commit),
+        patch.object(jobs, "_transcribe") as transcribe,
+    ):
+        request = asyncio.create_task(jobs.async_process(ident, audio_fixture(), "portrait"))
+        async with asyncio.timeout(3):
+            await committed.wait()
+        assert jobs.jobs[ident]["state"] == "transcribing"
+        await jobs.async_shutdown()
+        with pytest.raises(asyncio.CancelledError):
+            await request
+        transcribe.assert_not_awaited()
+    restarted = VoiceJobs(hass, entry)
+    await restarted.async_setup()
+    assert restarted.jobs[ident]["state"] == "accepted"
 
 
 async def test_failed_transcription_is_saved_when_shutdown_holds_lock(
@@ -542,6 +621,7 @@ async def test_failed_voice_cleanup_allows_frame_setup_and_frozen_result(
         stt.assert_not_awaited()
         assert (await backend.voice.store.async_load())[old]["state"] == "ready"
     await backend.async_status()
+    await backend.voice._history_write
     assert (await backend.voice.store.async_load())[old]["state"] == "expired"
 
 
@@ -731,6 +811,40 @@ async def test_status_view_lists_voice_requests_without_tombstones(
     assert jobs.jobs["c" * 32]["transcript"] == "A quiet forest"
 
 
+async def test_overlapping_polls_save_new_outcomes_without_waiting_for_another_poll(
+    backend_entry: Any,
+) -> None:
+    entry, request = backend_entry
+    backend = entry.runtime_data.backend
+    voice = backend.voice
+    first, second, now = "a" * 32, "b" * 32, dt_util.utcnow().timestamp()
+    for ident in (first, second):
+        voice.jobs[ident] = {
+            "state": "ready", "created": now, "hash": "digest", "orientation": "portrait",
+        }
+    write = voice.store._async_write_data
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def stall(data: dict) -> None:
+        started.set()
+        await release.wait()
+        await write(data)
+
+    with patch.object(voice.store, "_async_write_data", stall):
+        try:
+            request.return_value = {"jobs": [{"job_id": first, "state": "served", "served_at": now}]}
+            await asyncio.wait_for(backend.async_status(), 2)
+            await asyncio.wait_for(started.wait(), 2)
+            request.return_value = {"jobs": [{"job_id": second, "state": "failed"}]}
+            await asyncio.wait_for(backend.async_status(), 2)
+        finally:
+            release.set()
+        await asyncio.wait_for(voice._history_write, 2)
+    saved = await voice.store.async_load()
+    assert saved[first]["transfer"]["served_at"] == now
+    assert saved[second]["transfer"]["state"] == "failed"
+
+
 async def test_stalled_voice_write_defers_replacement_until_drain(
     hass: HomeAssistant, backend_entry: Any,
 ) -> None:
@@ -761,7 +875,14 @@ async def test_stalled_voice_write_defers_replacement_until_drain(
         poll = entry.async_create_background_task(hass, backend.async_status(), "test-voice-poll")
         try:
             await asyncio.wait_for(started.wait(), 2)
+            assert (await asyncio.wait_for(poll, 2))["jobs"][0]["served_at"] == now
             request.return_value = {"jobs": []}
+            scheduler = entry.runtime_data.scheduler
+            with patch.object(scheduler, "_async_rotate") as rotate:
+                async with voice.lock:
+                    await asyncio.wait_for(scheduler._async_tick(), 2)
+                rotate.assert_awaited_once_with(force=False)
+            assert backend.job_status(ident)["served_at"] == now
             with patch.object(VoiceJobs, "async_setup") as open_journal:
                 assert not await asyncio.wait_for(hass.config_entries.async_reload(entry.entry_id), 2)
                 assert entry.state is ConfigEntryState.SETUP_RETRY

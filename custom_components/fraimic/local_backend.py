@@ -172,9 +172,9 @@ class LocalBackend:
                 await self.async_schedule(deadline)
             self.status = await self.request("GET", "/bridge/state")
             if self.voice is not None:
-                await self.voice.async_remember_transfers(self.status.get("jobs") or [])
                 if self.voice.closed:
                     raise BackendUnavailable("Local backend unloaded during poll")
+                self.voice.remember_transfers(self.status.get("jobs") or [])
             self.online = True
         except BackendUnavailable:
             self.online = False

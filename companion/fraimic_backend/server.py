@@ -82,12 +82,16 @@ async def json_body(request: web.Request) -> dict[str, object]:
 async def _commit_transfer(update: Awaitable[None]) -> None:
     """Finish journal transitions in order even if the HTTP client disconnects."""
     task = asyncio.ensure_future(update)
-    try:
-        await asyncio.shield(task)
-    except asyncio.CancelledError:
-        # A running SQLite write cannot be cancelled. Don't let it race a retry.
-        await task
-        raise
+    cancelled = None
+    while not task.done():
+        try:
+            # Cancelling wait never cancels the SQLite writer, even repeatedly.
+            await asyncio.wait({task})
+        except asyncio.CancelledError as err:
+            cancelled = err
+    task.result()
+    if cancelled is not None:
+        raise cancelled
 
 
 class Backend:
@@ -453,16 +457,15 @@ class Backend:
             device = self.devices[job.device]
             if self._busy(device, except_job=job.id):
                 raise web.HTTPConflict(reason="frame_busy")
-            previous_busy = job.busy_until
+            previous = job.state, job.attempts, job.busy_until
             job.state, job.attempts = "transferring", job.attempts + 1
             job.busy_until = self.clock() + 180
             try:
                 await _commit_transfer(self._save(job))
             except (asyncio.CancelledError, Exception):
-                # No bytes have been sent. Restore the previous render guard.
-                job.restore_transfer_state()
-                job.busy_until = previous_busy
-                await self._save(job)
+                # Streaming never began. Keep the attempt and the old render guard.
+                job.state, job.attempts, job.busy_until = previous
+                await _commit_transfer(self._save(job))
                 raise
             data = job.asset
         reply = web.StreamResponse(headers={"Content-Type": "application/octet-stream",
