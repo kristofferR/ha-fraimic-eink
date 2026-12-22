@@ -94,12 +94,11 @@ class VoiceJobs:
         pending = self.hass.data[DOMAIN].get(DATA_PENDING_TRANSFERS, {})
         if self.entry.entry_id in pending:
             # Keep the handoff available if setup is cancelled during replay.
-            reports, failures = pending[self.entry.entry_id]
-            for ident, outcome in failures.items():
+            reports, states = pending[self.entry.entry_id]
+            for ident, (state, outcome) in states.items():
                 job = self.jobs.get(ident)
-                if job and job["state"] not in {"expired", "ready", "failed"}:
-                    job.update(state="failed", outcome=outcome)
-                    self._dirty = True
+                if job and job["state"] != "expired":
+                    self._record_state(job, state, outcome)
             await self.async_remember_transfers(reports)
             del pending[self.entry.entry_id]
 
@@ -127,11 +126,25 @@ class VoiceJobs:
                     {"job_id": ident, **job["transfer"]}
                     for ident, job in self.jobs.items() if "transfer" in job
                 ]
-                failures = {
-                    ident: job["outcome"] for ident, job in self.jobs.items()
-                    if job["state"] == "failed" and "outcome" in job
+                # An overlay failure can also leave an unsaved rollback of
+                # the forwarding marker before HA has authorized the call.
+                states = {
+                    ident: (job["state"], job.get("outcome")) for ident, job in self.jobs.items()
+                    if job["state"] in {"ready", "failed"}
+                    or (job["state"] == "accepted" and job.get("mode") == "fraimic")
                 }
-                pending[self.entry.entry_id] = reports, failures
+                pending[self.entry.entry_id] = reports, states
+
+    def _record_state(self, job: dict[str, Any], state: str, outcome: str | None = None) -> None:
+        """Record an outcome before shutdown can cancel a worker waiting for the lock."""
+        if job["state"] == state and job.get("outcome") == outcome:
+            return
+        job["state"] = state
+        if outcome is None:
+            job.pop("outcome", None)
+        else:
+            job["outcome"] = outcome
+        self._dirty = True
 
     async def _save(self, ident: str | None = None, **changes: object) -> None:
         # Store logs write errors and returns normally. Verify each journal
@@ -147,6 +160,8 @@ class VoiceJobs:
                 # Publish the dispatch only after verification. A poll may
                 # have added a transfer report while the write was in flight.
                 self.jobs.setdefault(ident, {}).update(changes)
+            # A worker can finish while the previous snapshot is being saved.
+            self._dirty = self.jobs != snapshot
 
     async def _flush_changes(self) -> None:
         """Retry maintenance writes without blocking setup or saved results."""
@@ -155,8 +170,6 @@ class VoiceJobs:
                 await self._save()
             except (HomeAssistantError, OSError):
                 _LOGGER.warning("Voice history changes are only in memory until storage recovers")
-            else:
-                self._dirty = False
 
     async def async_remember_transfers(self, reports: list[dict[str, Any]]) -> None:
         """Keep the outcome with the voice request when it leaves the eight-job snapshot."""
@@ -233,12 +246,17 @@ class VoiceJobs:
                     # The companion ended the job after the last durable HA write.
                     raise HomeAssistantError("Voice job is no longer active")
                 if job["state"] == "accepted" and self._voice().mode == "fraimic":
+                    # A refused write must leave the current picture's overlays intact.
+                    await self._save(ident, state="forwarded", mode="fraimic")
                     controller = self.entry.runtime_data.temporary_overlays
                     if controller is not None:
-                        await controller.async_invalidate()
-                    # Recorded first: a repeat of this job gets the "may have
-                    # finished" card instead of a second Fraimic request.
-                    await self._save(ident, state="forwarded", mode="fraimic")
+                        try:
+                            await controller.async_invalidate()
+                        except (Exception, asyncio.CancelledError):
+                            # No forwarding response has left HA yet.
+                            self._record_state(job, "accepted")
+                            await self._flush_changes()
+                            raise
                     raise ForwardToFraimic
                 task = self.entry.async_create_background_task(
                     self.hass, self._run(ident, pcm), f"fraimic-voice-{ident}"
@@ -305,8 +323,11 @@ class VoiceJobs:
                 await self._save()
                 packed, preview, _ = await library.async_render_for_entry(image_id, self.entry)
                 await self.hass.async_add_executor_job(self._write_panel, panel, packed)
-                job["state"] = "ready"
-                await self._save()
+                # The library image and panel are already saved. Retrying the
+                # final status write must not withhold those bytes from the companion.
+                self._record_state(job, "ready", "uncertain" if job.get("outcome") == "uncertain" else None)
+                async with self.lock:
+                    await self._flush_changes()
                 backend = self.entry.runtime_data.backend
                 if backend is not None:
                     image = library.get(image_id)
@@ -327,13 +348,12 @@ class VoiceJobs:
         except asyncio.CancelledError:
             raise
         except Exception as err:
+            # Failure to save the recovery card cannot settle an earlier timeout.
+            uncertain = job.get("outcome") == "uncertain" or job["state"] in {
+                "generating", "command", "forwarded",
+            }
+            self._record_state(job, "failed", "uncertain" if uncertain else "failed")
             async with self.lock:
-                # Failure to save the recovery card cannot settle an earlier timeout.
-                uncertain = job.get("outcome") == "uncertain" or job["state"] in {
-                    "generating", "command", "forwarded",
-                }
-                job.update(state="failed", outcome="uncertain" if uncertain else "failed")
-                self._dirty = True
                 await self._flush_changes()
             raise HomeAssistantError("Voice request failed; no automatic retry") from err
         finally:

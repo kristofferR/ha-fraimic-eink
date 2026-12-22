@@ -251,8 +251,13 @@ must preserve this directory.
   its provider task. HA unload cancels owned work; its journal prevents replay.
 - HA verifies a journal write before starting transcription, generating art,
   running an Assist command or telling the companion to forward a recording.
-  If that write fails, the call does not start. A failed forwarding write
-  leaves the recording eligible for same-ID recovery while the job is active.
+  If that write fails, the call does not start. A refused forwarding write
+  also leaves the current artwork and its overlays intact.
+- If the companion restarts during processing, it can resubmit the same job ID
+  while it still holds the recording. HA checks the journal before allowing any
+  call. Once the companion receives a 503, it ends the request and deletes the
+  audio. Restoring storage cannot resume that recording. A new request needs
+  a new recording.
 - An uncertain provider or command outcome is never invoked again for the same
   job ID. A later reconciliation can reuse a saved creation or return an uncertainty
   card. A failed initial request gets a short final error with no image URL, which
@@ -277,8 +282,10 @@ must preserve this directory.
   the file has to wait until the next cleanup. HA saves the private journal
   atomically and reads it back to check the write. Pending history changes
   are retried on the next poll or cleanup. Reload waits for pending writes.
-  If storage still fails during reload, HA passes unsaved failure and transfer outcomes
-  to the new entry in memory, including across setup retries when the
+  Once the library reference and panel file are saved, a failed final status
+  write does not prevent the companion from receiving the finished image.
+  If storage still fails during reload, HA passes unsaved completion and transfer
+  outcomes to the new entry in memory, including across setup retries when the
   companion is offline. A full HA restart before storage recovers
   can lose those unsaved observations.
   Library originals/provenance are permanent until deleted through normal library

@@ -147,6 +147,9 @@ async def test_failed_voice_write_before_dispatch(
     entry, _ = backend_entry
     jobs = entry.runtime_data.backend.voice
     ident, audio = "b" * 32, audio_fixture()
+    overlays = entry.runtime_data.temporary_overlays
+    base = (b"\x11" * 960_000, None, "none")
+    overlays.base, overlays.dirty = base, True
     write = jobs.store._async_write_data
 
     async def fail_dispatch(data: dict) -> None:
@@ -167,8 +170,10 @@ async def test_failed_voice_write_before_dispatch(
         assert jobs.jobs[ident] == saved
         if mode == "fraimic":
             assert saved["state"] == "accepted"
+            assert overlays.base is base and overlays.dirty
             with pytest.raises(ForwardToFraimic):
                 await jobs.async_process(ident, audio, "portrait")
+            assert overlays.base is None
             assert (await jobs.store.async_load())[ident]["state"] == "forwarded"
         else:
             assert saved["state"] == saved["outcome"] == "failed"
@@ -177,6 +182,83 @@ async def test_failed_voice_write_before_dispatch(
         assert stt.await_count == (1 if stage in {"generating", "command"} else 0)
         generate.assert_not_awaited()
         command.assert_not_awaited()
+
+
+async def test_failed_transcription_is_saved_when_shutdown_holds_lock(
+    backend_entry: Any,
+) -> None:
+    entry, _ = backend_entry
+    jobs = entry.runtime_data.backend.voice
+    ident = "a" * 32
+    started, release, failed = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def transcribe(pcm: bytes) -> str:
+        started.set()
+        await release.wait()
+        failed.set()
+        raise HomeAssistantError("No transcript")
+
+    with patch.object(jobs, "_transcribe", side_effect=transcribe):
+        request = asyncio.create_task(jobs.async_process(ident, audio_fixture(), "portrait"))
+        await started.wait()
+        async with jobs._write_lock:
+            shutdown = asyncio.create_task(jobs.async_shutdown())
+            await asyncio.sleep(0)
+            assert jobs.closed and jobs.lock.locked()
+            release.set()
+            await failed.wait()
+        await shutdown
+        with pytest.raises(asyncio.CancelledError):
+            await request
+    saved = (await jobs.store.async_load())[ident]
+    assert saved["state"] == saved["outcome"] == "failed"
+
+
+@pytest.mark.parametrize("blocked_state", ["ready", "failed"])
+async def test_voice_completion_survives_failed_journal_write_and_reload(
+    hass: HomeAssistant, backend_entry: Any, blocked_state: str,
+) -> None:
+    entry, _ = backend_entry
+    jobs = entry.runtime_data.backend.voice
+    ident, audio = "f" * 32, audio_fixture()
+    write = jobs.store._async_write_data
+
+    async def block_completion(data: dict) -> None:
+        if data["data"][ident]["state"] == blocked_state:
+            raise WriteError("disk full")
+        await write(data)
+
+    with (
+        patch.object(VoiceJobs, "_transcribe", return_value="A forest") as stt,
+        patch.object(VoiceJobs, "_generate", return_value=(image_fixture(), {"provider": "fake"})) as generate,
+    ):
+        with patch.object(jobs.store, "_async_write_data", block_completion):
+            if blocked_state == "failed":
+                # The result is on disk when the last handoff step fails.
+                with (
+                    patch.object(entry.runtime_data.temporary_overlays, "async_invalidate",
+                                 side_effect=HomeAssistantError("Storage unavailable")),
+                    pytest.raises(HomeAssistantError),
+                ):
+                    await jobs.async_process(ident, audio, "portrait")
+                assert (await jobs.store.async_load())[ident]["state"] == "ready"
+            else:
+                assert len(await jobs.async_process(ident, audio, "portrait")) == 960_000
+                assert (await jobs.store.async_load())[ident]["state"] == "rendering"
+            await jobs.async_shutdown()
+
+        restarted = VoiceJobs(hass, entry)
+        await restarted.async_setup()
+        journal = await restarted.store.async_load()
+        assert journal is not None
+        saved = journal[ident]
+        assert saved["state"] == blocked_state
+        if blocked_state == "failed":
+            assert saved["outcome"] == "failed"
+        assert len(await restarted.async_process(ident, audio, "portrait")) == 960_000
+        assert "outcome" not in restarted.jobs[ident]
+        stt.assert_awaited_once()
+        generate.assert_awaited_once()
 
 
 async def test_voice_hold_prevents_queue_send_and_releases_on_failure(
@@ -759,24 +841,34 @@ async def test_voice_card_preview_keeps_request_private(
     assert (await library.async_render_for_entry(image.image_id, entry))[0] == packed
 
 
+@pytest.mark.parametrize("read_only", [False, True])
 async def test_fraimic_voice_mode_keeps_job_retryable_if_overlay_invalidation_fails(
-    backend_entry: Any,
+    hass: HomeAssistant, backend_entry: Any, read_only: bool,
 ) -> None:
     entry, _ = backend_entry
     jobs = entry.runtime_data.backend.voice
     ident, audio = "f" * 32, audio_fixture()
-    with (
-        patch.object(VoiceJobs, "_voice", return_value=VoiceSettings(mode="fraimic")),
-        patch.object(entry.runtime_data.temporary_overlays, "async_invalidate",
-                     side_effect=[HomeAssistantError("Storage unavailable"), None]) as invalidate,
-    ):
-        with pytest.raises(HomeAssistantError, match="Storage unavailable"):
+
+    async def refuse() -> None:
+        if read_only:
+            jobs.store.make_read_only()  # The rollback write fails too.
+        raise HomeAssistantError("Storage unavailable")
+
+    with patch.object(VoiceJobs, "_voice", return_value=VoiceSettings(mode="fraimic")):
+        with (
+            patch.object(entry.runtime_data.temporary_overlays, "async_invalidate", side_effect=refuse),
+            pytest.raises(HomeAssistantError, match="Storage unavailable"),
+        ):
             await jobs.async_process(ident, audio, "portrait")
         assert jobs.jobs[ident]["state"] == "accepted"
+        if read_only:
+            assert (await jobs.store.async_load())[ident]["state"] == "forwarded"
+            await jobs.async_shutdown()
+            jobs = VoiceJobs(hass, entry)
+            await jobs.async_setup()
         with pytest.raises(ForwardToFraimic):
             await jobs.async_process(ident, audio, "portrait")
         assert jobs.jobs[ident]["state"] == "forwarded"
-        assert invalidate.await_count == 2
 
 
 async def test_failed_forward_write_keeps_terminal_report_after_reload(
