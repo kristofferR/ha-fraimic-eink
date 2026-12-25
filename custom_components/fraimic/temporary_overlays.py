@@ -171,7 +171,7 @@ class TemporaryOverlays:
 
     @property
     def holds_playback(self):
-        return self.base is not None and (
+        return self.base is not None and self.legacy_jobs is None and (
             self.active
             or self.dirty
             or self.signature(None, True) != self.last_signature
@@ -522,6 +522,7 @@ class TemporaryOverlays:
         )
         if (
             self.base is None
+            or self.legacy_jobs is not None
             or self._refreshing
             or (now < self._retry_at and not newly_expired)
         ):

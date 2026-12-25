@@ -320,9 +320,13 @@ must preserve this directory.
   the overlays belong to. For older saves, HA checks the delivery journal
   for a matching hash and evidence of acceptance. If a later request failed
   or the preview is ambiguous, the first poll or refresh checks the pending
-  and preview IDs against the companion. An outage leaves recovery pending.
-  If no matching record remains, HA releases playback and skips the refresh.
-  Send the picture again to use overlays on it.
+  and preview IDs against the companion. If the old companion already
+  removed a record, HA keeps the clean picture and overlay settings but
+  pauses automatic refreshes and lets playback continue. A later poll can
+  verify the picture, or you can send a picture again. An active temporary
+  overlay keeps its original expiry and refresh interval. HA discards the
+  saved composition if every candidate ID points to different artwork or
+  a later voice transfer replaced it.
 - When migrating a queued LAN composition, HA sends the clean picture to
   avoid including expired overlays. Before clearing the queue, HA saves
   and verifies the accepted ID, clean content hash, queue token and pending

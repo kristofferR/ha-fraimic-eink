@@ -213,7 +213,7 @@ class LocalBackend:
         return controller.submitted_job, controller.submitted_hash
 
     async def _async_recover_overlay(self, *, upload_lock_held: bool = False) -> dict[str, Any] | None:
-        """Resolve an older save on the first poll or refresh, never during frame setup."""
+        """Check an older save against the companion before refreshing it."""
         runtime = self.entry.runtime_data
         controller = runtime.temporary_overlays
         if controller is None or controller.legacy_jobs is None:
@@ -223,6 +223,7 @@ class LocalBackend:
         status = None
         verified = None
         superseded = False
+        mismatches = 0
         for ident in candidates or (None,):
             status = await self.request("GET", "/bridge/state", job_id=ident)
             if not isinstance(status.get("jobs"), list):
@@ -233,13 +234,16 @@ class LocalBackend:
                 superseded = True
                 break
             archived = status.get("archived_art")
-            if isinstance(archived, dict) and (archived.get("job_id"), archived.get("content_hash")) == (ident, digest):
+            if isinstance(archived, dict) and archived.get("job_id") == ident:
+                reported = archived.get("content_hash")
+            else:
+                reported = next((job.get("content_hash") for job in status["jobs"]
+                                 if job.get("kind") == "art" and job.get("job_id") == ident), None)
+            if reported and reported == digest:
                 verified = ident
                 break
-            if any(job.get("kind") == "art" and job.get("job_id") == ident
-                   and job.get("content_hash") == digest for job in status.get("jobs") or []):
-                verified = ident
-                break
+            if reported:
+                mismatches += 1
 
         async with nullcontext() if upload_lock_held else runtime.upload_lock:
             if self.voice is None or self.voice.closed:
@@ -253,8 +257,8 @@ class LocalBackend:
                 await controller.async_restore_job(verified)
             elif superseded and upload_lock_held:
                 raise BackendOverlaySuperseded("A voice transfer replaced this artwork")
-            else:
-                # Never refresh a legacy composition without a verified base.
+            # A missing record alone cannot prove the picture was replaced.
+            elif superseded or (candidates and mismatches == len(candidates)):
                 await controller.async_invalidate(upload_lock_held=True)
         return status
 

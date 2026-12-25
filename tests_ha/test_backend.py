@@ -311,6 +311,55 @@ async def test_overlay_identity_survives_interrupted_delivery(
         assert delivery.kwargs["overlay_base"] == (current, digest)
 
 
+@pytest.mark.parametrize("recovery", ["archive", "new_picture"])
+async def test_missing_legacy_transfer_preserves_the_overlay_window(
+    hass: HomeAssistant, backend_entry: Any, recovery: str,
+) -> None:
+    entry, request = backend_entry
+    runtime = entry.runtime_data
+    backend, overlays = runtime.backend, runtime.temporary_overlays
+    assert (await async_render_and_upload(hass, entry, image_fixture()))["backend_queued"]
+    backend.next_wake = int(dt_util.utcnow().timestamp() + 360)
+    note = [{"id": "note", "type": "text", "options": {"literal": "Lunch"}}]
+    assert (await overlays.async_show(note, 1800, refresh_interval=120))["backend_queued"]
+    saved = await overlays._store.async_load()
+    previous = saved.pop("submitted_job")
+    await overlays._store.async_save(saved)
+    # A rejected later submission replaced the pending ID. The old companion
+    # had already pruned the original job before it started keeping an archive.
+    backend.pending = {"id": "c" * 32, "hash": "different"}
+    runtime.temporary_overlays = restored = TemporaryOverlays(hass, entry)
+    await restored.async_setup()
+    request.reset_mock()
+    request.return_value = {"jobs": []}
+    await backend.async_status()
+    assert restored.base is not None and restored.active and not restored.holds_playback
+    request.reset_mock()
+    restored._next_refresh_at = 0
+    await restored._async_tick()
+    request.assert_not_awaited()
+    backend.next_wake = int(dt_util.utcnow().timestamp() + 360)
+    with pytest.raises(HomeAssistantError, match="verify the previous artwork"):
+        await restored.async_refresh()
+    request.assert_awaited_once_with("GET", "/bridge/state", job_id=previous)
+    assert await restored._store.async_load() == saved
+
+    runtime.temporary_overlays = reloaded = TemporaryOverlays(hass, entry)
+    await reloaded.async_setup()
+    if recovery == "archive":
+        request.return_value = {"jobs": [], "archived_art": {
+            "job_id": previous, "content_hash": saved["submitted_hash"],
+        }}
+        await backend.async_status()
+        assert reloaded.submitted_job == previous
+    else:
+        assert (await async_render_and_upload(hass, entry, image_fixture()))["backend_queued"]
+        assert reloaded.submitted_job == backend.pending["id"] != previous
+    assert reloaded.holds_playback
+    assert reloaded.temporary == saved["temporary"]
+    assert reloaded.expires_at == saved["expires_at"] and reloaded.refresh_interval == 120
+
+
 @pytest.mark.parametrize("matching", [True, False])
 async def test_legacy_preview_needs_content_evidence_before_refresh(
     hass: HomeAssistant, backend_entry: Any, matching: bool,
