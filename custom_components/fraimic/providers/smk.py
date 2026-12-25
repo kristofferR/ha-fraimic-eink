@@ -139,14 +139,14 @@ class SmkProvider(ArtProvider):
         random.shuffle(candidates)
         # Keep the first pick random. If IIIF is down, the normal download
         # budget should also reach a suitable catalog JPEG when one exists.
-        if candidates and not candidates[0].image_url.startswith(CATALOG_JPEG):
-            for index, candidate in enumerate(candidates):
-                if candidate.image_url.startswith(CATALOG_JPEG) and acceptable_for_fit(
-                    candidate.width or 0, candidate.height or 0,
-                    request.target_width, request.target_height, request.fit,
-                ):
+        for index, candidate in enumerate(candidates):
+            if candidate.image_url.startswith(CATALOG_JPEG) and acceptable_for_fit(
+                candidate.width or 0, candidate.height or 0,
+                request.target_width, request.target_height, request.fit,
+            ):
+                if index > 1:
                     candidates.insert(1, candidates.pop(index))
-                    break
+                break
         return candidates[:count]
 
     async def async_by_id(

@@ -1277,8 +1277,9 @@ def test_smk_candidates_use_random_offset_and_cache_total(
     assert len(session.calls) == 3  # total probe not repeated
 
 
+@pytest.mark.parametrize("fit", ["contain", "cover"])
 def test_smk_can_deliver_catalog_jpegs_when_the_iiif_host_is_down(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, fit: str,
 ) -> None:
     search = _fixture("smk_search.json")
     url = "https://api.smk.dk/api/v1/thumbnail/6d720d0f-e554-4f24-aae7-7693e872e4c4.jpg"
@@ -1287,6 +1288,14 @@ def test_smk_can_deliver_catalog_jpegs_when_the_iiif_host_is_down(
         "image_native": url, "image_thumbnail": url,
         "image_width": 1600, "image_height": 1246,
     }
+    if fit == "cover":
+        # The engine defers the portrait before spending its download budget.
+        portrait_url = smk.CATALOG_JPEG + "portrait.jpg"
+        portrait = {
+            **item, "object_number": "portrait", "image_native": portrait_url,
+            "image_thumbnail": portrait_url, "image_width": 1246, "image_height": 1600,
+        }
+        search["items"] = [portrait] + [search["items"][1]] * engine.MAX_DOWNLOAD_ATTEMPTS
     search["items"].append(item)
     session = FakeSession()
     session.add(smk.SEARCH_URL, FakeResponse(payload=search))
@@ -1294,11 +1303,14 @@ def test_smk_can_deliver_catalog_jpegs_when_the_iiif_host_is_down(
     session.add(url, FakeResponse(body=_png(1600, 1246)))
     monkeypatch.setattr(smk.random, "shuffle", lambda items: None)
     image = _run(engine.async_pick_and_download(
-        smk.SmkProvider(), session, SpyCache(), base.FetchRequest(1600, 1200, fit="contain"),
-        dims_of=_dims_from_png, max_downloads=2,
+        smk.SmkProvider(), session, SpyCache(), base.FetchRequest(1600, 1200, fit=fit),
+        dims_of=_dims_from_png,
     ))
     assert image.candidate.item_id == "KMS3109"
     assert session.requests[-1] == url
+    assert sum(link.startswith("https://iip.smk.dk/") for link in session.requests) == (
+        1 if fit == "contain" else 0
+    )
     assert smk.parse_smk_item({**item, "public_domain": False}) is None
     assert smk.parse_smk_item({**item, "image_width": 300}) is None
 
