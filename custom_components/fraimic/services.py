@@ -1111,12 +1111,12 @@ async def async_render_and_upload(
     overlay_signature = ""
     overlay_count = 0
 
-    async def accept_overlay(content_hash):
+    async def accept_overlay(content_hash, *, submitted_job=None):
         if overlay_controller is not None and overlay_source is not None:
             await overlay_controller.async_accept(
                 overlay_source, overlay_art, title, overlay_inherit,
                 overlay_signature, content_hash,
-                via_cloud=use_cloud, source=art_source,
+                via_cloud=use_cloud, source=art_source, submitted_job=submitted_job,
             )
             runtime.last_overlay_count = overlay_count
 
@@ -1264,7 +1264,7 @@ async def async_render_and_upload(
                 # bypass low-battery protection. Decide under the upload lock.
                 trigger = TRIGGER_OVERLAY_RESTORE
             if backend is not None:
-                from .backend_errors import BackendBusy
+                from .backend_errors import BackendBusy, BackendOverlaySuperseded
                 from .power import SKIP_LOW_BATTERY
 
                 # Local pull delivery owns sleep and wake timing. Preserve the
@@ -1280,10 +1280,13 @@ async def async_render_and_upload(
                     return deferred_result(SKIP_COALESCED)
                 if reason not in {SKIP_LOW_BATTERY, SKIP_COALESCED}:
                     try:
-                        await backend.async_deliver(
+                        submitted_job = await backend.async_deliver(
                             bin_data, expires_at=snapshot_deadline, title=title,
-                            preview_png=preview_png, source=art_source,
+                            preview_png=preview_png, source=art_source, overlay_refresh=overlay_refresh,
                         )
+                    except BackendOverlaySuperseded:
+                        await overlay_controller.async_invalidate(upload_lock_held=True)
+                        reason = "overlay_superseded"
                     except BackendBusy as err:
                         if queue_if_asleep:
                             raise ServiceValidationError(
@@ -1292,7 +1295,7 @@ async def async_render_and_upload(
                         reason = "backend_busy"
                     else:
                         queued, reason = True, None
-                        await accept_overlay(content_hash)
+                        await accept_overlay(content_hash, submitted_job=submitted_job)
                 return {
                     "mode": used_mode, "content_hash": content_hash,
                     "uploaded": False, "displayed": False,

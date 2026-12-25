@@ -1,6 +1,6 @@
 # Fraimic E-Ink Canvas for Home Assistant
 
-[![HACS](https://img.shields.io/badge/HACS-Custom-41BDF5.svg)](https://github.com/hacs/integration)
+[![HACS Default](https://img.shields.io/badge/HACS-Default-41BDF5.svg)](https://github.com/hacs/default)
 
 Browse artwork, build playlists, and manage your Fraimic colour e-ink frames from
 Home Assistant. The integration converts ordinary images for the six-colour
@@ -44,19 +44,24 @@ Set the mount rotation in the frame's options for portrait or landscape use.
 
 ### HACS
 
-1. In HACS, open **⋮ → Custom repositories**.
-2. Add `https://github.com/kristofferR/ha-fraimic-eink` as an **Integration**.
-3. Install **Fraimic E-Ink Canvas** and restart Home Assistant.
+1. Open **HACS** in the Home Assistant sidebar and search for **Fraimic**.
+2. Open **Fraimic E-Ink Canvas** and select **Download**.
+3. Restart Home Assistant.
+
+Fraimic is in the [default HACS catalog](https://github.com/hacs/default/pull/9296).
+Home Assistant 2026.3 and newer can show the [bundled integration icon](https://developers.home-assistant.io/blog/2026/02/24/brands-proxy-api/).
+Earlier supported versions may show a placeholder.
 
 For a manual installation, copy `custom_components/fraimic/` into your Home
 Assistant `config/custom_components/` directory and restart.
 
 ### Updating
 
-Back up Home Assistant, update the integration in HACS, restart Home Assistant,
-and reload the browser or companion-app page to load the new panel. Upgrading
-from 2.0 preserves your library, playlists, and delivery settings. Hybrid is
-optional; select it in the frame's integration options.
+Take a [full Home Assistant backup](#backing-up-your-library) and keep it
+for rollback. Update the integration in HACS, restart Home Assistant and
+reload the browser or companion-app page to load the new panel. Upgrading
+from 2.0 preserves your library, playlists, and delivery settings. You can
+enable Hybrid in the frame's integration options.
 
 **Upgrading from 1.x:** existing frame slides migrate into named playlists.
 
@@ -145,10 +150,14 @@ mode, “Show now” submits the image for a scheduled wake; it cannot wake a sl
 frame immediately. Hybrid uses the same scheduled delivery when the frame is
 asleep.
 
-The original artwork and crop controls appear immediately. Enable **Preview inside
-the crop (beta)** below Dithering to process only the selected area using the actual
-panel pixels and approximate Spectra 6 colours. Artwork outside the crop stays
-unchanged, and you can keep dragging and resizing the crop with preview enabled.
+With **Cover**, the crop controls appear once the picture dimensions are known.
+If the picture fails to load, choose **Retry image**. Your crop and display
+settings are preserved. You can still queue the picture while it loads.
+
+Enable **Preview inside the crop (beta)** below Dithering to process only the
+selected area using the actual panel pixels and approximate Spectra 6 colours.
+Artwork outside the crop stays unchanged. You can keep dragging and resizing
+the crop with preview enabled.
 Previews warm in the background when the panel opens, starting with the selected
 mode. Changing crop, fit or tone replaces the pending work; your selected mode
 takes priority. With artwork caching disabled, only the selected mode is warmed
@@ -427,6 +436,32 @@ eviction; **off** disables the persistent cache. The integration prepares the
 next three fixed playlist pictures by default (configurable from 0 to 12).
 Dynamic dashboards and camera snapshots render at display time.
 
+### Backing up your library
+
+Keep `<config>/fraimic_library/manifest.json` and the entire
+`<config>/fraimic_library/originals/` directory together. The manifest stores
+image IDs, albums, crops, and creation details. The library rebuilds missing
+thumbnails and frame renders from these files. To keep playlists, scenes, and
+integration settings too, use a full Home Assistant backup. If the manifest
+temporarily cannot be read, setup retries without replacing the library.
+
+**Rolling back to 3.3.2 or earlier** can affect frames even if you never
+picked a new collection yourself. Automatic rotation can add Mia, Rijksmuseum
+or Featured landscapes to a queue. Older versions can fail to load a frame
+if its queue or last displayed picture references one of these sources.
+
+1. Before downgrading, take a **separate, current full backup** to preserve
+   slides and edits made since the upgrade.
+2. Restore the **pre-upgrade backup** before starting the older integration.
+   It contains the compatible state, without those later edits.
+
+If you already downgraded, reinstall the newer integration before editing
+playlists or setting up another frame. Version 3.3.2 skips unsupported
+slides when reading playlists. Saving any playlist, or adding or enabling a
+frame that still needs its first migration, can rewrite the entire collection
+without those slides. After a rewrite, use the newer version with a backup
+that includes the slides or add them again manually.
+
 ## Automations and entities
 
 Open **Developer Tools → Actions** to use the frame picker and available fields.
@@ -495,13 +530,22 @@ preview outside the Fraimic sidebar.
 
 ## Artwork sources
 
-Keyless sources include The Met, Art Institute of Chicago, Cleveland Museum of
-Art, SMK, Smithsonian, Wellcome, Reframed, Wallhaven,
-Wikimedia picture of the day, Bing, NASA APOD, NASA Image Library, and Lorem Picsum.
-`shuffle` selects any available source.
+Choose a source in the gallery or use its ID in `fraimic.show_online_image`.
+`shuffle` selects any available source. These collections need no API key.
 
-Optional Unsplash and Pexels keys enable additional photography sources. NASA
-APOD and Smithsonian work with demo keys; personal keys raise their limits.
+| Source | ID | Try it |
+|---|---|---|
+| [Japanese woodblocks (Mia)](https://collections.artsmia.org/art/7505) | `mia` | Search for Hokusai or Hiroshige in the Minneapolis Institute of Art's public-domain prints. |
+| [Rijksmuseum](https://www.rijksmuseum.nl/en/collection) | `rijksmuseum` | Search paintings by artist, then by title if the artist search is empty. Random picks sample a decade from the 1600s to the 1800s. |
+| [Featured landscapes](https://commons.wikimedia.org/wiki/Category:Featured_pictures_of_landscapes_in_Norway) | `landscapes` | Browse Wikimedia Commons photos by country, or use a country name such as `Norway` as the action's query. |
+
+Other keyless sources include The Met, Art Institute of Chicago, Cleveland
+Museum of Art, SMK, Smithsonian, Wellcome, Reframed, Wallhaven, Wikimedia
+picture of the day, Bing, NASA APOD, NASA Image Library, and Lorem Picsum.
+
+Optional Unsplash and Pexels keys enable additional photography sources.
+Both NASA sources work without a key. Smithsonian uses a demo key by default
+and accepts a personal key for higher limits.
 Configure keys and the default source for the **New artwork** button in the
 frame's options. Source availability and usage rights vary; consult the original
 artwork's attribution and licence.

@@ -2086,8 +2086,8 @@ class FraimicPanel extends HTMLElement {
       if (generation !== this._detailGeneration || !this._modal) return;
       this._detail = { ...detail, source, itemId };
       const key = this._cropKey(source, itemId, this._selectedFrameId);
-      const crop = this._cropDrafts.get(key) || detail.saved_crop || this._defaultCrop(detail, this._frame);
-      this._cropDrafts.set(key, crop);
+      const crop = this._cropDrafts.get(key) || detail.saved_crop ||
+        (detail.dimensions_known === false ? null : this._defaultCrop(detail, this._frame));
       this._detailOptions = { fit: "cover", mode: "auto", tone: "balanced", crop };
       this._previewEnabled = false;
       this._previewScale = "fit";
@@ -2099,8 +2099,9 @@ class FraimicPanel extends HTMLElement {
     const detail = this._detail;
     if (!detail) return;
     const options = this._detailOptions;
-    const crop = this._rotateCrop(options.crop, detail.saved_rotation);
-    const cropWindow = `<div class="crop-window${options.fit === "cover" ? "" : " fixed"}" data-crop-window data-label="Visible on ${h(this._frame.name)}" style="${this._cropStyle(options.fit === "cover" ? crop : [0, 0, 1, 1])}"><canvas role="img" aria-label="Selected crop with tone and dithering applied" hidden></canvas><span class="crop-preview-status" data-crop-preview-status hidden></span>${options.fit === "cover" ? '<span class="crop-resize" data-crop-resize></span>' : ""}</div>`;
+    const crop = this._rotateCrop(this._editorCrop, detail.saved_rotation);
+    const editable = options.fit === "cover" && detail.dimensions_known !== false;
+    const cropWindow = `<div class="crop-window${editable ? "" : " fixed"}" data-crop-window data-label="Visible on ${h(this._frame.name)}" style="${this._cropStyle(options.fit === "cover" ? crop : [0, 0, 1, 1])}"><canvas role="img" aria-label="Selected crop with tone and dithering applied" hidden></canvas><span class="crop-preview-status" data-crop-preview-status hidden></span>${editable ? '<span class="crop-resize" data-crop-resize></span>' : ""}</div>`;
     const relatedFrame = this._frames.filter((frame) => frame.id !== this._selectedFrameId).sort((a, b) => this._fitDifference(detail, a) - this._fitDifference(detail, b))[0];
     const sourceHref = this._safeHref(detail.source_page_url);
     const artAspect = options.fit === "cover" ? this._detailSourceRatio : this._frameAspect;
@@ -2113,7 +2114,8 @@ class FraimicPanel extends HTMLElement {
       <div class="detail-workspace">
         <div class="detail-section-head"><h3>${h(this._frame.name)}</h3><span class="spacer"></span><span class="counter">${h(this._frame.width)} × ${h(this._frame.height)}${this._panelPpi ? ` · ${this._panelPpi} PPI` : ""}</span></div>
         <div class="artwork-viewport${this._previewEnabled && this._previewScale !== "fit" ? " zoomed" : ""}" data-artwork-viewport><div class="crop-stage" style="--art-aspect:${artAspect};--art-rotation:${detail.saved_rotation || 0}deg"><img ${this._imageAttrs(detail.image_url, `${detail.title}${detail.artist ? `, ${detail.artist}` : ""}`)} style="object-fit:${options.fit === "contain" ? "contain" : "fill"}">${cropWindow}</div></div>
-        ${options.fit === "cover" ? `<div class="crop-tools"><button class="btn small" data-crop-command="reset"><ha-icon icon="mdi:restore"></ha-icon> Reset</button><button class="btn small" data-crop-command="centre"><ha-icon icon="mdi:image-filter-center-focus"></ha-icon> Centre</button><button class="btn small" data-crop-command="in"><ha-icon icon="mdi:magnify-plus-outline"></ha-icon> Zoom in</button><button class="btn small" data-crop-command="out"><ha-icon icon="mdi:magnify-minus-outline"></ha-icon> Zoom out</button></div><p class="crop-hint"><ha-icon icon="mdi:cursor-move"></ha-icon> Drag the crop to choose what stays inside the frame.</p>` : `<p class="crop-hint">${h(fitNotes[options.fit])}.</p>`}
+        ${editable ? `<div class="crop-tools"><button class="btn small" data-crop-command="reset"><ha-icon icon="mdi:restore"></ha-icon> Reset</button><button class="btn small" data-crop-command="centre"><ha-icon icon="mdi:image-filter-center-focus"></ha-icon> Centre</button><button class="btn small" data-crop-command="in"><ha-icon icon="mdi:magnify-plus-outline"></ha-icon> Zoom in</button><button class="btn small" data-crop-command="out"><ha-icon icon="mdi:magnify-minus-outline"></ha-icon> Zoom out</button></div><p class="crop-hint"><ha-icon icon="mdi:cursor-move"></ha-icon> Drag the crop to choose what stays inside the frame.</p>` : `<p class="crop-hint">${h(fitNotes[options.fit])}.</p>`}
+        <div class="preview-status" data-artwork-error data-error="true" role="status" hidden>Could not load the picture. <button class="btn small" data-artwork-retry>Retry image</button></div>
         ${this._detailPreviewTemplate()}
       </div>
       <aside class="detail-inspector" aria-label="Display settings">
@@ -2176,8 +2178,35 @@ class FraimicPanel extends HTMLElement {
     this._previewObserver?.disconnect();
     const viewport = this.shadowRoot.querySelector("[data-artwork-viewport]");
     if (viewport) {
-      this._previewObserver = new ResizeObserver(() => this._sizeArtworkPreview());
+      const image = viewport.querySelector(".crop-stage img");
+      const error = this.shadowRoot.querySelector("[data-artwork-error]");
+      const failed = () => {
+        if (this._detail === detail && image.isConnected && error) error.hidden = false;
+      };
+      this.shadowRoot.querySelector("[data-artwork-retry]")?.addEventListener("click", () => {
+        this._signedPaths.delete(detail.image_url);
+        this._renderDetailModal();
+      });
+      const measure = () => {
+        if (this._detail !== detail || !image.isConnected) return;
+        if (!image.naturalWidth || !image.naturalHeight) return failed();
+        // Only replace placeholder dimensions. Keep catalog sizes and explicit crops.
+        if (detail.dimensions_known !== false || this._cropDragging) return;
+        Object.assign(detail, { width: image.naturalWidth, height: image.naturalHeight, dimensions_known: true });
+        options.crop ||= this._defaultCrop(detail, this._frame);
+        this._renderDetailModal();
+      };
+      image.addEventListener("error", failed, { once: true });
+      // An unsigned image with no src also reports complete.
+      if (image.complete && (image.naturalWidth || image.currentSrc || image.src)) queueMicrotask(measure);
+      else image.addEventListener("load", measure, { once: true });
+      this._previewObserver = new ResizeObserver(() => {
+        if (this._cropDragging) return;
+        this._sizeArtworkPreview();
+        this._paintDetailPreview();
+      });
       this._previewObserver.observe(viewport);
+      this._previewObserver.observe(viewport.querySelector("[data-crop-window]"));
       this._sizeArtworkPreview();
       this._queueDetailPreview();
     }
@@ -2313,7 +2342,7 @@ class FraimicPanel extends HTMLElement {
       stage.style.width = "100%";
     } else {
       const frameWidth = [90, 270].includes(this._frame.rotation) ? this._frame.height : this._frame.width;
-      const crop = this._rotateCrop(this._detailOptions.crop, this._detail.saved_rotation);
+      const crop = this._rotateCrop(this._editorCrop, this._detail.saved_rotation);
       const fraction = this._detailOptions.fit === "cover" ? crop[2] - crop[0] : 1;
       const scale = this._previewScale === "pixels" ? 1 / (window.devicePixelRatio || 1) : (this._previewRuler * 25.4 / 50) / this._panelPpi;
       const width = frameWidth * scale / fraction;
@@ -2353,12 +2382,21 @@ class FraimicPanel extends HTMLElement {
     badge.hidden = !this._previewEnabled || Boolean(bitmap);
     badge.textContent = error ? "Preview failed. Retry below Dithering." : message;
     if (!bitmap) return;
-    canvas.style.imageRendering = this._previewScale === "pixels" ? "pixelated" : "auto";
-    if (canvas.dataset.previewKey === state.wanted) return;
-    // Keep the canvas at panel resolution even at physical-size zoom.
-    canvas.width = bitmap.width;
-    canvas.height = bitmap.height;
-    canvas.getContext("2d").drawImage(bitmap, 0, 0);
+    // CSS minification can skip whole rows of dither dots. Resample from the
+    // native bitmap at device resolution and retain every dot for 1:1 zoom.
+    const pixels = this._previewScale === "pixels";
+    canvas.style.imageRendering = pixels ? "pixelated" : "auto";
+    const bounds = canvas.getBoundingClientRect();
+    const dpr = window.devicePixelRatio || 1;
+    const width = pixels ? bitmap.width : Math.min(bitmap.width, Math.round(bounds.width * dpr));
+    const height = pixels ? bitmap.height : Math.min(bitmap.height, Math.round(bounds.height * dpr));
+    if (!width || !height) return;
+    if (canvas.dataset.previewKey === state.wanted && canvas.width === width && canvas.height === height) return;
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext("2d");
+    ctx.imageSmoothingQuality = "high";
+    ctx.drawImage(bitmap, 0, 0, width, height);
     canvas.dataset.previewKey = state.wanted;
   }
 
@@ -2435,6 +2473,11 @@ class FraimicPanel extends HTMLElement {
 
   _cropStyle(crop) { return `left:${crop[0] * 100}%;top:${crop[1] * 100}%;width:${(crop[2] - crop[0]) * 100}%;height:${(crop[3] - crop[1]) * 100}%`; }
 
+  get _editorCrop() {
+    // Keep provisional geometry out of actions and previews while the image loads.
+    return this._detailOptions.crop || this._defaultCrop(this._detail, this._frame);
+  }
+
   get _detailSourceRatio() {
     const ratio = (this._detail.width || 4) / (this._detail.height || 3);
     return [90, 270].includes(this._detail.saved_rotation) ? 1 / ratio : ratio;
@@ -2458,8 +2501,9 @@ class FraimicPanel extends HTMLElement {
   }
 
   _adjustCrop(command) {
+    if (this._detail.dimensions_known === false) return;
     if (command === "reset") return this._setDetailCrop(this._defaultCrop(this._detail, this._frame));
-    const [x0,y0,x1,y1] = this._detailOptions.crop;
+    const [x0,y0,x1,y1] = this._editorCrop;
     if (command === "centre") return this._setDetailCrop([(1 - (x1 - x0)) / 2, (1 - (y1 - y0)) / 2, (1 + (x1 - x0)) / 2, (1 + (y1 - y0)) / 2]);
     const currentWidth = x1 - x0, currentHeight = y1 - y0;
     const scale = command === "in" ? .88 : Math.min(1.12, 1 / currentWidth, 1 / currentHeight);
@@ -2468,10 +2512,11 @@ class FraimicPanel extends HTMLElement {
   }
 
   _dragCrop(event, resize) {
+    if (this._detail.dimensions_known === false) return;
     const target = event.currentTarget;
     const stage = target.closest(".crop-stage");
     const windowNode = stage.querySelector("[data-crop-window]");
-    const original = this._rotateCrop(this._detailOptions.crop, this._detail.saved_rotation);
+    const original = this._rotateCrop(this._editorCrop, this._detail.saved_rotation);
     this._cropDragging = true;
     this._paintDetailPreview();
     const startX = event.clientX, startY = event.clientY;
@@ -3773,20 +3818,25 @@ class FraimicPanel extends HTMLElement {
       ? `<section class="auto-section"><h3>${preview.status === "waiting" ? "Waiting on the frame" : "Last handoff"}</h3><div class="backend-pending">${preview.thumbnail_url ? `<img ${this._imageAttrs(preview.thumbnail_url, "")}>` : ""}<div class="row-copy"><b>${h(preview.title)}</b><div class="backend-steps">${preview.handed_off_at ? `<span class="done">Handed off ${h(clock(preview.handed_off_at))}</span>` : ""}<span>${h(this._previewMeta(preview))}</span></div></div></div></section>`
       : "";
     const modes = Object.fromEntries(VOICE_MODES);
-    const pills = { served: ["Served", "ok"], ready: ["Ready", "active"], working: ["Working", "active"], forwarded: ["Sent to Fraimic", "active"], failed: ["Failed", "error"], uncertain: ["Uncertain", "warn"] };
+    const pills = { served: ["Served", "ok"], ready: ["Ready", "active"], working: ["Working", "active"], forwarded: ["Sent to Fraimic", "active"], failed: ["Failed", "error"], uncertain: ["Uncertain", "warn"], unavailable: ["Unavailable", "warn"], unknown: ["Unknown", "warn"] };
     const requests = (status.requests || []).map((request) => {
       const [label, tone] = pills[request.status] || [request.status, ""];
       const meta = request.status === "uncertain" ? "May have finished. It will not run again by itself."
-        : request.status === "failed" ? "Nothing changed on the frame."
+        : request.status === "unknown" ? "No download status from the companion."
+        : request.status === "unavailable" ? "The download is no longer available."
+        : request.status === "failed" ? "The voice request failed."
         : [modes[request.mode], request.style, request.cost != null ? usd(request.cost) : ""].filter(Boolean).join(" · ");
       const what = request.transcript ? `“${request.transcript}”` : request.mode === "fixed" ? "Fixed picture" : request.mode === "fraimic" ? "Recording sent to Fraimic" : "No transcript";
       const inner = `<time>${h(clock(request.created))}</time><div class="row-copy"><b>${h(what)}</b><span>${h(meta)}</span></div><span class="status-pill ${tone}">${h(label)}</span>`;
       return request.image_id ? `<button class="voice-request" data-detail="saved:${h(request.image_id)}" aria-label="Open the picture for ${h(what)}">${inner}</button>` : `<div class="voice-request">${inner}</div>`;
     }).join("");
     const mode = status.voice_mode ? `<p class="auto-hint">Voice button: ${h(modes[status.voice_mode] || status.voice_mode)} · <button class="link-btn" data-ai-settings>Change in AI art</button></p>` : "";
+    const history = status.voice_recovering
+      ? `<p class="auto-hint">New voice requests are paused while Home Assistant restores the history. Picture playback and downloads of completed results can continue.</p>`
+      : requests || `<p class="auto-hint">No voice requests in the last 24 hours.</p>`;
     return `<section class="auto-section"><div class="backend-tiles">${companion}${frame}${wake}</div></section>
       ${handoff}
-      <section class="auto-section"><h3>Voice requests</h3>${mode}<div>${requests || `<p class="auto-hint">No voice requests in the last 24 hours.</p>`}</div></section>`;
+      <section class="auto-section"><h3>Voice requests</h3>${mode}<div>${history}</div></section>`;
   }
 
   _untilLabel(iso) {
@@ -3874,22 +3924,24 @@ class FraimicPanel extends HTMLElement {
     img.dataset.signing = "true";
     const cached = this._cachedSignedPath(path);
     if (cached) { if (img.isConnected) img.src = cached; return; }
-    let pending = this._signedPathPromises.get(path);
-    if (!pending) {
-      pending = this._hass.callWS({ type: "auth/sign_path", path, expires: 3600 })
-        .then((result) => {
-          this._signedPaths.set(path, { path: result.path, expiresAt: Date.now() + 55 * 60 * 1000 });
-          if (this._signedPaths.size > SIGNED_PATH_LIMIT) this._signedPaths.delete(this._signedPaths.keys().next().value);
-          return result.path;
-        })
-        .finally(() => this._signedPathPromises.delete(path));
-      this._signedPathPromises.set(path, pending);
-    }
     try {
+      let pending = this._signedPathPromises.get(path);
+      if (!pending) {
+        pending = this._hass.callWS({ type: "auth/sign_path", path, expires: 3600 })
+          .then((result) => {
+            if (!result.path) throw new Error("Missing signed image path");
+            this._signedPaths.set(path, { path: result.path, expiresAt: Date.now() + 55 * 60 * 1000 });
+            if (this._signedPaths.size > SIGNED_PATH_LIMIT) this._signedPaths.delete(this._signedPaths.keys().next().value);
+            return result.path;
+          })
+          .finally(() => this._signedPathPromises.delete(path));
+        this._signedPathPromises.set(path, pending);
+      }
       const signed = await pending;
       if (img.isConnected && img.dataset.path === path) img.src = signed;
     } catch (_error) {
       delete img.dataset.signing;
+      if (img.isConnected && img.dataset.path === path) img.dispatchEvent(new Event("error"));
     }
   }
 }

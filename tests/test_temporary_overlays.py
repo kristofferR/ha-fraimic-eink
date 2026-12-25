@@ -21,7 +21,7 @@ def controller(monkeypatch):
     saved = {}
 
     class Store:
-        def __init__(self, _hass, _version, key):
+        def __init__(self, _hass, _version, key, *, atomic_writes=False):
             self.key = key
 
         async def async_load(self):

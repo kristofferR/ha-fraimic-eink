@@ -31,13 +31,9 @@ show_online_image:
     provider:
       name: Source
       description: >-
-        Where to get the image. "shuffle" picks any available source. Museums
-        (met, aic, cleveland, smk, smithsonian) serve
-        public-domain masterpieces; reframed is Reframed Gallery's curated
-        catalogue; wallhaven is a searchable SFW wallpaper catalogue;
-        wellcome is open-access illustration and art; wikimedia, bing and apod
-        are picture-of-the-day sources; nasa searches the NASA image archive;
-        picsum is random stock photos.
+        Pick a collection, daily image or photography source. "shuffle"
+        picks any available source. Unsplash and Pexels require a key in
+        the frame options.
       required: true
       default: shuffle
       selector:
@@ -53,6 +49,10 @@ show_online_image:
               value: cleveland
             - label: SMK (National Gallery of Denmark)
               value: smk
+            - label: Japanese woodblocks (Mia)
+              value: mia
+            - label: Rijksmuseum
+              value: rijksmuseum
             - label: Reframed Gallery
               value: reframed
             - label: Wallhaven (SFW wallpapers)
@@ -69,13 +69,20 @@ show_online_image:
               value: apod
             - label: NASA Image Library (searchable)
               value: nasa
+            - label: Featured landscapes
+              value: landscapes
             - label: Lorem Picsum (random photos)
               value: picsum
+            - label: Unsplash (API key required)
+              value: unsplash
+            - label: Pexels (API key required)
+              value: pexels
     query:
       name: Search query
       description: >-
-        Keyword for sources that support search (wallhaven, unsplash, pexels,
-        nasa, smithsonian, wellcome). Other sources ignore it.
+        Try an artist or subject for museum collections, a country such as
+        Norway for Featured landscapes, or a keyword for searchable photos.
+        Sources without search ignore this field.
       required: false
       example: northern lights
       selector:

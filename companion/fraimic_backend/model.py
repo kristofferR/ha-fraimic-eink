@@ -129,10 +129,25 @@ class Job:
     audio: bytes = field(default=b"", repr=False)
     asset: bytes = field(default=b"", repr=False)
 
+    def restore_transfer_state(self) -> None:
+        """A broken retry cannot undo a previously completed transfer."""
+        if self.served_at is not None:
+            self.state = "served"
+        elif self.attempts >= MAX_PANEL_ATTEMPTS:
+            self.state, self.asset = "failed", b""
+        else:
+            self.state = "ready"
+
+    @property
+    def awaiting_recovery(self) -> bool:
+        # Only finalize binds the orientation. An upload retained after that
+        # point has no worker and must reacquire a slot before it can resume.
+        return self.kind == "voice" and self.state == "uploaded" and self.orientation is not None
+
     def busy(self, now: float) -> bool:
         return self.busy_until > now or (
-            self.kind == "voice" and self.state in {"uploading", "uploaded", "processing"}
-            and self.expires > now
+            self.kind == "voice" and self.expires > now
+            and self.state in {"uploading", "uploaded", "processing"} and not self.awaiting_recovery
         )
 
     def status(self) -> dict[str, object]:

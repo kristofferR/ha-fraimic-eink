@@ -179,20 +179,18 @@ class FraimicLibrary:
         move_legacy_dir(self.root / "renders", self.renders_dir)
         for path in (self.root, self.originals_dir, self.thumbs_dir, self.renders_dir):
             path.mkdir(parents=True, exist_ok=True)
-        if not self.manifest_path.exists():
-            return {}
         try:
             data = json.loads(self.manifest_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as err:
-            # Never wipe a manifest we failed to parse — move it aside so the
-            # originals stay recoverable, and start empty.
-            _LOGGER.error(
-                "Fraimic library manifest is unreadable (%s); starting fresh", err
-            )
-            try:
-                self.manifest_path.rename(self.manifest_path.with_suffix(".corrupt"))
-            except OSError:
-                pass
+        except FileNotFoundError:
+            return {}
+        except ValueError as err:
+            # Only malformed content warrants quarantine. A failed read or
+            # rename must abort setup before an empty library can be saved.
+            backup = self.manifest_path.with_suffix(".corrupt")
+            if backup.exists():
+                backup = self.manifest_path.with_suffix(f".{uuid.uuid4().hex}.corrupt")
+            self.manifest_path.rename(backup)
+            _LOGGER.error("Invalid Fraimic library manifest (%s), saved as %s", err, backup)
             return {}
         return manifest_from_dict(data)
 

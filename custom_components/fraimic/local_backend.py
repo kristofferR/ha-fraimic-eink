@@ -9,6 +9,7 @@ import hmac
 import json
 import time
 import uuid
+from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
@@ -25,7 +26,9 @@ from .const import (
     CONF_HEIGHT, CONF_ROTATION, CONF_WIDTH, DEFAULT_HEIGHT, DEFAULT_ROTATION,
     DEFAULT_WIDTH, DOMAIN,
 )
-from .backend_errors import BackendBusy, BackendExpired, BackendUnauthorized, BackendUnavailable
+from .backend_errors import (
+    BackendBusy, BackendExpired, BackendOverlaySuperseded, BackendUnauthorized, BackendUnavailable,
+)
 from .helpers import loaded_fraimic_entries
 from .image_convert import bin_to_png
 
@@ -75,6 +78,7 @@ async def async_bridge_request(
     hass: HomeAssistant, url: str, token: str, method: str, path: str, *,
     data: bytes | None = None, payload: dict[str, object] | None = None,
     job_id: str | None = None, expires_at: float | None = None,
+    overlay_base: tuple[str, str] | None = None,
 ) -> dict[str, Any]:
     """One authenticated companion bridge call with a bounded JSON reply."""
     headers = {"Authorization": f"Bearer {token}"}
@@ -82,6 +86,8 @@ async def async_bridge_request(
         headers["X-Fraimic-Job"] = job_id
     if expires_at is not None:
         headers["X-Fraimic-Expires"] = str(int(expires_at))
+    if overlay_base is not None:
+        headers["X-Fraimic-Overlay-Job"], headers["X-Fraimic-Overlay-Hash"] = overlay_base
     if data is not None:
         headers["Content-Type"] = "application/octet-stream"
     try:
@@ -95,7 +101,7 @@ async def async_bridge_request(
                 raise BackendBusy("The local backend is handling another delivery or voice request")
             if reply.status == 410:
                 raise BackendExpired("The previous local delivery has expired")
-            if reply.status != 200:
+            if reply.status not in (200, 412):
                 raise BackendUnavailable("The local backend rejected the request")
             raw = bytearray()
             async for chunk in reply.content.iter_chunked(4096):
@@ -105,6 +111,10 @@ async def async_bridge_request(
             result = json.loads(raw)
             if not isinstance(result, dict):
                 raise BackendUnavailable("The local backend returned invalid state")
+            if reply.status == 412:
+                if overlay_base is not None and result.get("error") == "overlay_superseded":
+                    raise BackendOverlaySuperseded("A voice transfer replaced this artwork")
+                raise BackendUnavailable("The local backend rejected the request")
             return result
     except (aiohttp.ClientError, TimeoutError, ValueError) as err:
         raise BackendUnavailable("The local backend is unavailable") from err
@@ -152,14 +162,14 @@ class LocalBackend:
             self.preview = preview
         self.voice = VoiceJobs(self.hass, self.entry)
         await self.voice.async_setup()
-        self.entry.async_on_unload(self.voice.shutdown)
 
     async def request(self, method: str, path: str, *, data: bytes | None = None,
                       payload: dict[str, object] | None = None,
-                      job_id: str | None = None, expires_at: float | None = None) -> dict[str, Any]:
+                      job_id: str | None = None, expires_at: float | None = None,
+                      overlay_base: tuple[str, str] | None = None) -> dict[str, Any]:
         return await async_bridge_request(
             self.hass, self.url, self.token, method, path, data=data,
-            payload=payload, job_id=job_id, expires_at=expires_at,
+            payload=payload, job_id=job_id, expires_at=expires_at, overlay_base=overlay_base,
         )
 
     async def async_status(self) -> dict[str, Any]:
@@ -171,7 +181,19 @@ class LocalBackend:
                 if deadline is not None and deadline <= time.time() + 30:
                     deadline = int(time.time() + 60)
                 await self.async_schedule(deadline)
-            self.status = await self.request("GET", "/bridge/state")
+            status = await self._async_recover_overlay()
+            if status is None:
+                base = self._overlay_base()
+                status = await self.request(
+                    "GET", "/bridge/state", job_id=base[0] if base else (self.preview or {}).get("job"),
+                )
+            self.status = status
+            if self.voice is not None:
+                if not self.voice.closed:
+                    self.voice.remember_transfers(self.status.get("jobs") or [])
+                    await self._async_retire_replaced_overlays()
+                if self.voice.closed:
+                    raise BackendUnavailable("Local backend unloaded during poll")
             self.online = True
         except BackendUnavailable:
             self.online = False
@@ -183,8 +205,97 @@ class LocalBackend:
         self.entry.runtime_data.coordinator.async_backend_contact(self.status.get("device", {}))
         return self.status
 
+    def _overlay_base(self) -> tuple[str, str] | None:
+        """Use the accepted composition's identity even if the preview save was interrupted."""
+        controller = self.entry.runtime_data.temporary_overlays
+        if controller is None or not controller.submitted_hash or not controller.submitted_job:
+            return None
+        return controller.submitted_job, controller.submitted_hash
+
+    async def _async_recover_overlay(self, *, upload_lock_held: bool = False) -> dict[str, Any] | None:
+        """Check an older save against the companion before refreshing it."""
+        runtime = self.entry.runtime_data
+        controller = runtime.temporary_overlays
+        if controller is None or controller.legacy_jobs is None:
+            return None
+        candidates, digest = controller.legacy_jobs, controller.submitted_hash
+        preview = self.preview
+        status = None
+        verified = None
+        superseded = False
+        mismatches = 0
+        for ident in candidates or (None,):
+            status = await self.request("GET", "/bridge/state", job_id=ident)
+            if not isinstance(status.get("jobs"), list):
+                raise BackendUnavailable("The local backend returned incomplete artwork history")
+            if ident is None:
+                break
+            if self._overlay_superseded(status, (ident, digest)):
+                superseded = True
+                break
+            archived = status.get("archived_art")
+            if isinstance(archived, dict) and archived.get("job_id") == ident:
+                reported = archived.get("content_hash")
+            else:
+                reported = next((job.get("content_hash") for job in status["jobs"]
+                                 if job.get("kind") == "art" and job.get("job_id") == ident), None)
+            if reported and reported == digest:
+                verified = ident
+                break
+            if reported:
+                mismatches += 1
+
+        async with nullcontext() if upload_lock_held else runtime.upload_lock:
+            if self.voice is None or self.voice.closed:
+                raise BackendUnavailable("Local backend unloaded during recovery")
+            if (controller is not runtime.temporary_overlays or controller.legacy_jobs is not candidates
+                or self.preview is not preview):
+                if upload_lock_held:
+                    raise BackendUnavailable("Artwork changed during overlay recovery")
+                return None  # A newer handoff won while the poll was in flight.
+            if verified:
+                await controller.async_restore_job(verified)
+            elif superseded and upload_lock_held:
+                raise BackendOverlaySuperseded("A voice transfer replaced this artwork")
+            # A missing record alone cannot prove the picture was replaced.
+            elif superseded or (candidates and mismatches == len(candidates)):
+                await controller.async_invalidate(upload_lock_held=True)
+        return status
+
+    @staticmethod
+    def _overlay_superseded(status: dict[str, Any], base: tuple[str, str]) -> bool:
+        replaced = status.get("superseded_art")
+        if isinstance(replaced, dict) and (replaced.get("job_id"), replaced.get("content_hash")) == base:
+            return True
+        # Older companions report only the jobs. Compare times from that same
+        # clock and keep a picture that has not yet been served.
+        jobs = status.get("jobs") or []
+        art = next((j for j in jobs if j.get("kind") == "art" and j.get("job_id") == base[0]), None)
+        if not art or art.get("state") == "transferring" or art.get("content_hash") != base[1]:
+            return False
+        served = art.get("served_at")
+        return isinstance(served, (float, int)) and any(
+            job.get("kind") == "voice" and isinstance(job.get("served_at"), (float, int))
+            and job["served_at"] > served for job in jobs
+        )
+
+    async def _async_retire_replaced_overlays(self) -> None:
+        """A late voice download can follow a newer artwork handoff."""
+        runtime = self.entry.runtime_data
+        controller = runtime.temporary_overlays
+        preview, status = self.preview, self.status
+        base = self._overlay_base()
+        if controller is None or base is None or not self._overlay_superseded(status, base):
+            return
+        async with runtime.upload_lock:
+            if (self.preview is preview and self.status is status and self.voice is not None
+                and not self.voice.closed and self._overlay_base() == base):
+                await controller.async_invalidate(upload_lock_held=True)
+
     def _changed(self) -> None:
         """Entities and the panel read backend state directly; nudge them."""
+        if self.voice is not None and self.voice.closed:
+            return  # Late replies must not restart the old coordinator's timers.
         coordinator = getattr(self.entry.runtime_data, "coordinator", None)
         if coordinator is not None:
             coordinator.async_update_listeners()
@@ -202,9 +313,18 @@ class LocalBackend:
         return SUMMARY_STATES.get(str(latest.get("state")), "idle")
 
     def job_status(self, ident: str | None) -> dict[str, Any] | None:
-        """The companion's latest report for one job, if still listed."""
-        return next((job for job in self.status.get("jobs") or []
-                     if ident is not None and job.get("job_id") == ident), None)
+        """Return an observed voice outcome or a currently listed job."""
+        if ident is not None and self.voice is not None:
+            outcome = self.voice.jobs.get(ident, {}).get("transfer")
+            if isinstance(outcome, dict):
+                return outcome
+        report = next((job for job in self.status.get("jobs") or []
+                       if ident is not None and job.get("job_id") == ident), None)
+        if report and report.get("state") in {"ready", "transferring"}:
+            expires = report.get("expires_at")
+            if isinstance(expires, (int, float)) and expires <= time.time() and report.get("served_at") is None:
+                return {**report, "state": "expired"}
+        return report
 
     def missed_wake(self, last_seen: float | None) -> int | None:
         """The earliest due wake the frame has not acknowledged."""
@@ -268,8 +388,14 @@ class LocalBackend:
 
     async def async_deliver(self, packed: bytes, *, expires_at: float | None = None,
                             title: str | None = None, preview_png: bytes | None = None,
-                            source: dict[str, Any] | None = None) -> None:
-        """Persist the request identity before an ambiguous HTTP exchange."""
+                            source: dict[str, Any] | None = None, overlay_refresh: bool = False) -> str:
+        """Persist the request identity before sending and return the accepted job ID."""
+        if overlay_refresh:
+            await self._async_recover_overlay(upload_lock_held=True)
+            controller = self.entry.runtime_data.temporary_overlays
+            if controller is None or controller.base is None or controller.legacy_jobs is not None:
+                raise HomeAssistantError("Could not verify the previous artwork. Send a picture first.")
+        overlay_base = self._overlay_base() if overlay_refresh else None
         digest = hashlib.sha256(packed).hexdigest()
         pending_expiry = self.pending.get("expires_at") if self.pending is not None else None
         if (self.pending is None or self.pending["hash"] != digest
@@ -281,14 +407,14 @@ class LocalBackend:
             await self._save()
         try:
             accepted = await self.request("POST", "/bridge/delivery", data=packed,
-                                          job_id=self.pending["id"], expires_at=expires_at)
+                                          job_id=self.pending["id"], expires_at=expires_at, overlay_base=overlay_base)
         except BackendExpired:
             # A definitive tombstone permits a new delivery of the same art.
             # Connection failures keep the old ID; they never enter this path.
             self.pending = {"id": uuid.uuid4().hex, "hash": digest}
             await self._save()
             accepted = await self.request("POST", "/bridge/delivery", data=packed,
-                                          job_id=self.pending["id"], expires_at=expires_at)
+                                          job_id=self.pending["id"], expires_at=expires_at, overlay_base=overlay_base)
         if "expires_at" in accepted:
             self.pending["expires_at"] = accepted["expires_at"]
         # The reply is one job; keep the cached state's shape until the next poll.
@@ -308,10 +434,12 @@ class LocalBackend:
                 )
             except ValueError:
                 preview_png = None
-        self.set_preview(self.pending["id"], preview_png, title=title or "Artwork", source=source)
+        ident: str = self.pending["id"]
+        self.set_preview(ident, preview_png, title=title or "Artwork", source=source)
         # Keep the accepted identity through scheduler persistence. Deduplicate
         # repeated content unless its accepted expiry changes or elapses.
         await self.async_resume_delivery()
+        return ident
 
     async def async_resume_delivery(self) -> None:
         """Protect accepted artwork once the startup scheduler is available."""
@@ -330,6 +458,7 @@ class BackendStatusView(HomeAssistantView):
 
     async def get(self, request: web.Request, entry_id: str) -> web.Response:
         from .ai_manager import get_ai_manager
+        from .backend_voice import TERMINAL_TRANSFERS
         from .http_helpers import require_loaded_entry
         from .library import get_library
 
@@ -351,7 +480,7 @@ class BackendStatusView(HomeAssistantView):
         voice = backend.voice
         requests = []
         cutoff = time.time() - 86400
-        jobs = sorted(((ident, job) for ident, job in (voice.jobs if voice is not None else {}).items()
+        jobs = sorted(((ident, job) for ident, job in (voice.jobs if voice is not None and voice.ready else {}).items()
                        if job["created"] >= cutoff),
                       key=lambda item: item[1]["created"], reverse=True)
         for ident, job in jobs:
@@ -368,10 +497,19 @@ class BackendStatusView(HomeAssistantView):
             elif companion.get("served_at") is not None:
                 status = "served"
             elif job["state"] == "ready":
-                status = "ready"
+                # HA may retain a frozen result after its download ticket dies.
+                state = companion.get("state")
+                if state in {"ready", "transferring"}:
+                    status = "ready"
+                elif state in {"uploading", "uploaded", "processing"}:
+                    status = "working"
+                else:
+                    status = "unavailable" if state in TERMINAL_TRANSFERS else "unknown"
+            elif companion.get("state") in TERMINAL_TRANSFERS:
+                # A terminal companion report outlives an interrupted HA step.
+                status = "uncertain"
             elif job["state"] == "forwarded":
-                # The companion's record says whether Fraimic's picture got through.
-                status = "uncertain" if companion.get("state") in ("failed", "uncertain", "expired") else "forwarded"
+                status = "forwarded"
             else:
                 status = "working"
             requests.append({
@@ -393,6 +531,7 @@ class BackendStatusView(HomeAssistantView):
             "next_wake": iso(backend.next_wake),
             "missed_wake": iso(backend.missed_wake(coordinator.last_seen)),
             "voice_mode": manager.voice(entry.entry_id).mode if manager is not None else None,
+            "voice_recovering": voice is not None and not voice.ready,
             "requests": requests,
         })
 
@@ -405,7 +544,7 @@ class BackendVoiceView(HomeAssistantView):
     requires_auth = False
 
     async def post(self, request: web.Request) -> web.Response:
-        from .backend_voice import ForwardToFraimic
+        from .backend_voice import ForwardToFraimic, VoiceRecoveryPending
 
         hass: HomeAssistant = request.app[KEY_HASS]
         authorization = request.headers.get("Authorization", "").encode("utf-8", "surrogateescape")
@@ -426,10 +565,17 @@ class BackendVoiceView(HomeAssistantView):
                     audio.extend(chunk)
                     if len(audio) > 2_128_192:
                         raise web.HTTPRequestEntityTooLarge(max_size=2_128_192, actual_size=len(audio))
-            packed = await backend.voice.async_process(ident, bytes(audio), orientation)
+            preview = (backend.preview or {}).get("job")
+            newer_art = (
+                request.headers.get("X-Fraimic-Newer-Art") == "1"
+                or preview in request.headers.get("X-Fraimic-Newer-Voice", "").split(",")
+            )
+            packed = await backend.voice.async_process(ident, bytes(audio), orientation, newer_art=newer_art)
         except ForwardToFraimic:
             return web.Response(status=202, headers={"X-Fraimic-Forward": "fraimic", "Cache-Control": "no-store"})
-        except (HomeAssistantError, ValueError, TimeoutError):
+        except VoiceRecoveryPending:
+            return web.Response(status=409, headers={"X-Fraimic-Voice": "recovering", "Cache-Control": "no-store"})
+        except (HomeAssistantError, ValueError, OSError):
             # Exception messages can contain transcript/provider URLs.
             return web.Response(status=503, text="voice_job_failed")
         return web.Response(body=packed, content_type="application/octet-stream",

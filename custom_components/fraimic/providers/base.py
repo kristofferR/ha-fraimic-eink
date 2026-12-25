@@ -9,6 +9,8 @@ suite.
 
 from __future__ import annotations
 
+import html
+import re
 from dataclasses import dataclass
 from typing import Any
 
@@ -29,13 +31,17 @@ class ArtFetchError(Exception):
     """
 
 
+class ArtNotFoundError(ArtFetchError):
+    """An individual catalog record is missing or has been removed."""
+
+
 @dataclass(frozen=True)
 class FetchRequest:
     """What the frame needs right now."""
 
     target_width: int  # viewed orientation (after mount rotation)
     target_height: int
-    query: str | None = None  # photo providers only; museums ignore it
+    query: str | None = None
     api_key: str | None = None
     fit: str = "cover"
 
@@ -137,3 +143,9 @@ def api_headers(extra: dict[str, str] | None = None) -> dict[str, str]:
     if extra:
         headers.update(extra)
     return headers
+
+
+def plain_text(value: str) -> str:
+    """Turn HTML titles and credits into plain gallery and caption text."""
+    text = html.unescape(re.sub(r"<[^>]+>", "", value))
+    return " ".join(text.split()).replace(" ,", ",")

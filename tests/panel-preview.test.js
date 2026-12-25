@@ -9,7 +9,8 @@ function harness({ bytes = 100, deferred = false } = {}) {
   let Panel, nextTimer = 0;
   runInNewContext(source, {
     HTMLElement: class {}, customElements: { define: (_name, cls) => { Panel = cls; } },
-    URLSearchParams, AbortController,
+    URLSearchParams, AbortController, Event, queueMicrotask, window: { devicePixelRatio: 2 },
+    ResizeObserver: class { observe() {} disconnect() {} },
     setTimeout: (callback) => { const id = ++nextTimer; timers.set(id, callback); return id; },
     clearTimeout: (id) => timers.delete(id),
     createImageBitmap: async () => {
@@ -46,6 +47,117 @@ function harness({ bytes = 100, deferred = false } = {}) {
 
 const mode = (request) => new URL(request.key, "http://test").searchParams.get("mode");
 
+test("a portrait without catalog dimensions gets a frame-shaped crop when the image loads", async () => {
+  const { panel } = harness();
+  const image = Object.assign(new EventTarget(), {
+    isConnected: true, naturalWidth: 0, naturalHeight: 0,
+  });
+  const viewport = { querySelector: () => image };
+  Object.assign(panel, {
+    _frames: [{ id: "frame", width: 1600, height: 1200 }],
+    _cropDrafts: new Map(), _detailGeneration: 0,
+    _api: async () => ({ width: 4, height: 3, dimensions_known: false }),
+    _findItem() {}, _openModal() {}, _renderDetailModal() {}, _sizeArtworkPreview() {},
+    shadowRoot: {
+      querySelector: (selector) => selector === "[data-artwork-viewport]" ? viewport : null,
+      querySelectorAll: () => [],
+    },
+  });
+  const open = async () => {
+    await panel._openDetail("rijksmuseum", "200108369");
+    panel._bindDetailModal();
+  };
+  await open();
+  panel._adjustCrop("in");
+  expect(panel._detailOptions.crop).toBeNull();
+  expect(new URL(panel._detailPreview.wanted, "http://test").searchParams.has("crop")).toBe(false);
+  Object.assign(image, { naturalWidth: 2155, naturalHeight: 2400 });
+  image.dispatchEvent(new Event("load"));
+  expect(panel._detailSourceRatio).toBeCloseTo(2155 / 2400);
+  const [left, top, right, bottom] = panel._detailOptions.crop;
+  expect((right - left) * 2155 / ((bottom - top) * 2400)).toBeCloseTo(4 / 3);
+  expect(top + bottom).toBeCloseTo(1);
+
+  const draft = [0, .1, 1, .6];
+  panel._setDetailCrop(draft);
+  image.complete = true;
+  await open();
+  expect(panel._detail.dimensions_known).toBe(true);
+  expect(panel._detailOptions.crop).toEqual(draft);
+});
+
+for (const [cause, known] of [
+  ["download", false], ["cached image", false], ["signing", false],
+  ["download", true], ["cached image", true], ["signing", true],
+]) {
+  test(`a failed ${cause} offers retry with ${known ? "known" : "unknown"} dimensions and keeps the crop`, async () => {
+    const { panel } = harness();
+    const path = "/api/fraimic/gallery/image";
+    const image = Object.assign(new EventTarget(), {
+      isConnected: true, naturalWidth: 0, naturalHeight: 0, complete: cause !== "download",
+      dataset: { path }, src: cause === "signing" ? "" : "/signed",
+    });
+    const error = { hidden: true }, retry = new EventTarget();
+    const nodes = {
+      "[data-artwork-viewport]": { querySelector: () => image },
+      "[data-artwork-error]": error, "[data-artwork-retry]": retry,
+    };
+    const draft = panel._detailOptions.crop;
+    const renders = [];
+    Object.assign(panel._detail, { dimensions_known: known, image_url: path });
+    Object.assign(panel, {
+      _frames: [{ id: "frame", name: "Test frame", width: 1600, height: 1200 }],
+      _signedPaths: new Map(), _signedPathPromises: new Map(),
+      _hass: { callWS: async () => { throw new Error("Signing failed"); } },
+      _openModal(_title, body) { renders.push(body); }, _sizeArtworkPreview() {},
+      shadowRoot: { querySelector: (selector) => nodes[selector], querySelectorAll: () => [] },
+    });
+    if (image.src) panel._signedPaths.set(path, { path: image.src, expiresAt: Date.now() + 60000 });
+    panel._bindDetailModal();
+    await Promise.resolve();
+    if (cause === "signing") {
+      expect(error.hidden).toBe(true);
+      await panel._signImage(image);
+    } else if (cause === "download") {
+      image.dispatchEvent(new Event("error"));
+    }
+    expect(error.hidden).toBe(false);
+    expect(renders).toHaveLength(0);
+    expect(panel._detail.dimensions_known).toBe(known);
+    retry.dispatchEvent(new Event("click"));
+    expect(renders).toHaveLength(1);
+    expect(renders[0]).toContain(`data-path="${path}"`);
+    expect(renders[0]).toContain("data-artwork-retry");
+    expect(renders[0].includes("data-crop-command")).toBe(known);
+    expect(panel._detailOptions.crop).toBe(draft);
+  });
+}
+
+test("fitted previews resample the native dots on resize and keep 1:1 inspection exact", () => {
+  const { panel } = harness();
+  delete panel._paintDetailPreview;
+  const draws = [];
+  const context = { drawImage(...args) { draws.push(args); } };
+  const bounds = { width: 412, height: 309 };
+  const canvas = {
+    style: {}, dataset: {}, getContext: () => context, getBoundingClientRect: () => bounds,
+  };
+  panel.shadowRoot = { querySelector: (selector) => selector.endsWith("canvas") ? canvas : { dataset: {} } };
+  const image = { width: 1600, height: 1200 };
+  panel._detailPreview = { bitmap: { key: "art", image }, wanted: "art", errors: new Map() };
+  panel._previewEnabled = true;
+  panel._previewScale = "fit";
+  panel._paintDetailPreview();
+  expect(context.imageSmoothingQuality).toBe("high");
+  panel._paintDetailPreview();
+  Object.assign(bounds, { width: 320, height: 240 });
+  panel._paintDetailPreview();
+  panel._previewScale = "pixels";
+  panel._paintDetailPreview();
+  expect(draws).toEqual([[image, 0, 0, 824, 618], [image, 0, 0, 640, 480], [image, 0, 0, 1600, 1200]]);
+  expect(canvas.style.imageRendering).toBe("pixelated");
+});
+
 test("player uses polled frame data for missed wakes and LAN actions", () => {
   const { panel } = harness();
   panel._frames = [{ id: "frame", name: "Frame", delivery: "local", missed_wake: null, last_seen: 1 }];
@@ -80,6 +192,18 @@ test("terminal handoffs explain why delivery is no longer offered", () => {
     expect(html).not.toContain("Offered at");
     expect(html).not.toContain("Waiting on the frame");
   }
+});
+
+test("backend distinguishes voice recovery from empty history", () => {
+  const { panel } = harness();
+  panel._frames = [];
+  panel._backendStatus = { online: true, voice_recovering: true, requests: [] };
+  const body = panel._backendBody();
+  expect(body).toContain("Connected");
+  expect(body).toContain("New voice requests are paused");
+  expect(body).not.toContain("No voice requests");
+  panel._backendStatus.voice_recovering = false;
+  expect(panel._backendBody()).toContain("No voice requests");
 });
 
 test("opening warms all dither modes without decoding or displaying them", async () => {

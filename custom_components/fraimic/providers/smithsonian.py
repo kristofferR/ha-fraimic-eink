@@ -1,7 +1,7 @@
 """Smithsonian Open Access — CC0 artworks via the api.data.gov EDAN search.
 
 Works keyless through the shared ``DEMO_KEY`` (≈30 requests/hour per IP, so
-demo results are cached hard, like APOD); a free api.data.gov key raises the
+demo results are cached for 30 minutes); a free api.data.gov key raises the
 limit and can be set in the options. Zero-query default: American Art Museum
 paintings. A ``query`` searches the whole image collection instead. Delivery
 is the IDS service, which resizes via ``max=`` (verified live).

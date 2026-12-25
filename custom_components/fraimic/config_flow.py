@@ -52,7 +52,6 @@ from .const import (
     CONF_DEFAULT_PROVIDER,
     CONF_FRAME_MODEL,
     CONF_HEIGHT,
-    CONF_NASA_API_KEY,
     CONF_NETWORK_SCAN,
     CONF_PEXELS_KEY,
     CONF_PLAYLIST_PREFETCH,
@@ -528,10 +527,6 @@ class FraimicOptionsFlow(OptionsFlow):
                             else PROVIDER_SHUFFLE  # unset or a retired source
                         ),
                     ): vol.In((PROVIDER_SHUFFLE, *PROVIDER_KEYS)),
-                    vol.Optional(
-                        CONF_NASA_API_KEY,
-                        description={"suggested_value": o.get(CONF_NASA_API_KEY)},
-                    ): str,
                     vol.Optional(
                         CONF_SMITHSONIAN_KEY,
                         description={"suggested_value": o.get(CONF_SMITHSONIAN_KEY)},

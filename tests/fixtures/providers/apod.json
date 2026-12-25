@@ -1,8 +1,10 @@
 {
   "date": "2026-07-04",
   "title": "Pathfinder on Mars",
-  "url": "https://apod.nasa.gov/apod/image/2607/PIA00621_1080CWb.jpg",
-  "hdurl": "https://apod.nasa.gov/apod/image/2607/PIA00621.jpg",
+  "permalink": "https://science.nasa.gov/image-article/apod-2026-july-4-pathfinder-on-mars/",
   "media_type": "image",
-  "copyright": null
+  "credit": "<b> Image Credit: </b> <a href=\"https://science.nasa.gov/mission/mars-pathfinder/\" target=\"_blank\">Mars Pathfinder</a> , JPL , <a href=\"https://www.nasa.gov/\" target=\"_blank\">NASA</a>",
+  "copyright": "<b> Image Credit: </b> <a href=\"https://science.nasa.gov/mission/mars-pathfinder/\" target=\"_blank\">Mars Pathfinder</a> , JPL , <a href=\"https://www.nasa.gov/\" target=\"_blank\">NASA</a>",
+  "url": "https://science.nasa.gov/image-article/apod-2026-july-4-pathfinder-on-mars/",
+  "hdurl": "https://assets.science.nasa.gov/content/dam/science/cds/apod/apod/2026/july/PIA00621.jpg"
 }

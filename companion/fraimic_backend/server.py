@@ -8,8 +8,11 @@ import hmac
 import json
 import logging
 import secrets
+import sqlite3
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
+from dataclasses import replace
+from functools import partial
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -20,7 +23,7 @@ from .model import (
     ART_TTL, ASSET_TTL, JOB_TTL, MAX_AUDIO, MAX_JOBS, MAX_JSON, MAX_PANEL, MAX_PANEL_ATTEMPTS,
     MAX_STORAGE, TERMINAL, Device, Job, origin, validate_panel, validate_wav,
 )
-from .store import Store
+from .store import JournalWriter, Store, Transfer
 
 VoiceProcessor = Callable[[Device, Job], Awaitable[bytes]]
 # Fraimic's own API, used only when HA's voice mode hands a recording to
@@ -28,6 +31,13 @@ VoiceProcessor = Callable[[Device, Job], Awaitable[bytes]]
 VENDOR_URL = "https://origin.fraimic.com"
 _NO_USER = object()
 _LOGGER = logging.getLogger(__name__)
+TRANSFER_TIMEOUT = 6  # Allow SQLite's five-second busy timeout.
+VOICE_RECOVERY_DELAYS = (1, 2, 4, 8)  # Part of the existing 480-second finalize budget.
+MAX_VOICE_HINTS = 64  # At most 2,111 bytes of comma-separated job IDs.
+
+
+class _VoiceNotDispatched(Exception):
+    """The journal is still recovering or the recording is no longer active."""
 
 
 def response(body: object, status: int = 200) -> web.Response:
@@ -93,7 +103,9 @@ class Backend:
         self.store = Store(database)
         self.clock = clock
         self.jobs: dict[str, Job] = {}
-        self._pending_art_cancellations: set[str] = set()
+        self._archived: dict[tuple[str, str], Transfer] = {}
+        self._pending_saves: set[str] = set()
+        self._transfers: set[asyncio.Future[None]] = set()
         self.wakes: dict[str, int | None] = {}
         self.telemetry: dict[str, dict[str, object]] = {}
         self.lock = asyncio.Lock()
@@ -101,31 +113,74 @@ class Backend:
         self.session: aiohttp.ClientSession | None = None
         self.process_voice = process_voice or self._ha_voice
 
-    async def _save(self, job: Job) -> None:
-        await asyncio.to_thread(self.store.save, job)
+    async def _commit_transfer(self, update: Awaitable[None]) -> None:
+        """Give a disconnected request a bounded wait for its journal update."""
+        task = asyncio.ensure_future(update)
+        self._transfers.add(task)
+        task.add_done_callback(self._transfers.discard)
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + TRANSFER_TIMEOUT
+            while not task.done() and (remaining := deadline - loop.time()) > 0:
+                try:
+                    await asyncio.wait({task}, timeout=remaining)
+                except asyncio.CancelledError:
+                    continue  # Repeated cancellation does not extend the deadline.
+            # Completion can still be waiting for the service lock. Keep it
+            # owned until it finishes or the backend shuts down.
+            task.add_done_callback(lambda done: None if done.cancelled() else done.exception())
+            raise
+
+    async def _save(self, job: Job, *, deadline: float | None = None) -> None:
+        # HA remembers terminal reports across restarts. Only publish one
+        # once SQLite can no longer restore the previous active job.
+        if job.state in TERMINAL:
+            self._pending_saves.add(job.id)
+        snapshot = replace(job)
+        if deadline is None and job.id in self._pending_saves:
+            deadline = asyncio.get_running_loop().time() + TRANSFER_TIMEOUT
+        async with asyncio.timeout_at(deadline):
+            await self.writer.write(partial(self.store.save, snapshot))
+        if job == snapshot:
+            self._pending_saves.discard(job.id)
 
     async def setup(self) -> None:
         self.jobs, self.wakes, self.telemetry = await asyncio.to_thread(self.store.load)
+        self._archived = await asyncio.to_thread(self.store.last_transfers)
         for device in self.devices.values():
             binding = hashlib.sha256(f"{device.device_key}\0{device.user_id}\0{device.display_type}".encode()).hexdigest()
             await asyncio.to_thread(self.store.enroll, device.id, binding)
-        self.session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=500))
+        self.writer = JournalWriter()
+        try:
+            await self._restore_jobs()
+            self.session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=500))
+        except BaseException:
+            self.writer.close()
+            raise
+
+    async def _restore_jobs(self) -> None:
         async with self.lock:
             for job in self.jobs.values():
                 if job.state == "processing":
                     # The HA journal decides whether a same-ID request can resume.
                     job.state = "uploaded"
                     await self._save(job)
-                elif job.state == "transferring":
-                    job.state = "ready"
-                    await self._save(job)
+                elif job.state in {"transferring", "ready"}:
+                    # Older journals can also contain an interrupted retry as ready.
+                    previous = job.state
+                    job.restore_transfer_state()
+                    if job.state != previous:
+                        await self._save(job)
             await self._expire()
 
     async def close(self) -> None:
-        tasks = list(self.tasks.values())
+        tasks = [*self.tasks.values(), *self._transfers]
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        self.writer.close()
         if self.session:
             await self.session.close()
 
@@ -133,38 +188,84 @@ class Backend:
         now = self.clock()
         completed_voices = [j for j in self.jobs.values()
                             if j.kind == "voice" and j.content_hash and j.state != "uncertain"]
-        for job in list(self.jobs.values()):
+        pending, stale = [], []
+        for job in self.jobs.values():
             # Reconstruct supersession after a restart if an art save failed.
             if (job.kind == "art" and job.state == "ready" and job.offered_at is None
-                and any(v.device == job.device and v.created >= job.created for v in completed_voices)):
-                await self._cancel_art(job)
-            elif job.id in self._pending_art_cancellations:
-                await self._cancel_art(job)
-            if job.expires <= now and job.state not in TERMINAL:
-                job.state = "expired"
-                job.audio = job.asset = b""
-                await self._save(job)
+                and any(v.device == job.device and v.created > job.created for v in completed_voices)):
+                self._mark_ended(job, "cancelled")
+            elif job.expires <= now and job.state not in TERMINAL:
+                self._mark_ended(job, "expired")
             if job.state in TERMINAL and job.expires + 86400 <= now:
-                await asyncio.to_thread(self.store.delete, job.id)
-                del self.jobs[job.id]
-                self._pending_art_cancellations.discard(job.id)
+                stale.append(job.id)
+            elif job.id in self._pending_saves:
+                pending.append(job)
 
-    async def _cancel_art(self, art: Job) -> None:
-        art.state, art.asset = "cancelled", b""
-        self._pending_art_cancellations.add(art.id)
+        # Stop serving every expired ticket before storage can stall. One
+        # deadline covers the sweep, including retries and tombstone removal.
+        if not pending and not stale:
+            return
         try:
-            await self._save(art)
-        except Exception as error:
-            # Preserve completed voice output and suppress art until a retry saves it.
-            _LOGGER.error("Artwork cancellation could not be saved (%s); retrying on the next tick",
-                          type(error).__name__)
-        else:
-            self._pending_art_cancellations.discard(art.id)
+            async with asyncio.timeout(TRANSFER_TIMEOUT):
+                for job in pending:
+                    await self._save_outcome(job)
+                for ident in stale:
+                    job = self.jobs[ident]
+                    key = job.device, job.kind
+                    previous = self._archived.get(key)
+                    transfer = None
+                    if job.served_at is not None and (previous is None or job.served_at > previous.served_at):
+                        transfer = Transfer(job.served_at, job.id if job.kind == "art" else None,
+                                            job.content_hash if job.kind == "art" else None)
+                    await self.writer.write(partial(self.store.delete, job, transfer))
+                    if transfer is not None:
+                        self._archived[key] = transfer
+                    del self.jobs[ident]
+                    self._pending_saves.discard(ident)
+        except (OSError, sqlite3.Error) as error:
+            _LOGGER.warning("Job cleanup interrupted (%s); retrying on the next tick",
+                            type(error).__name__)
 
-    def _capacity(self, extra: int = 0) -> None:
-        active = [j for j in self.jobs.values() if j.state not in TERMINAL]
-        if (len(active) >= MAX_JOBS or len(self.tasks) >= MAX_JOBS
-            or sum(len(j.audio) + len(j.asset) for j in active) + extra > MAX_STORAGE):
+    async def _save_outcome(self, job: Job, *, deadline: float | None = None) -> None:
+        """Retry the latest state, including rollbacks that still own a panel."""
+        self._pending_saves.add(job.id)
+        try:
+            await self._save(job, deadline=deadline)
+        except Exception as error:
+            _LOGGER.error("Job outcome could not be saved (%s); retrying on the next tick",
+                          type(error).__name__)
+
+    def _mark_ended(self, job: Job, state: str) -> None:
+        job.state, job.audio, job.asset = state, b"", b""
+        self._pending_saves.add(job.id)
+
+    async def _end_job(self, job: Job, state: str) -> None:
+        """Stop serving the job immediately, retrying failed writes on cleanup."""
+        self._mark_ended(job, state)
+        await self._save_outcome(job)
+
+    def _capacity(self, reserved: int, *, recording_for: str | None = None,
+                  current: Job | None = None) -> None:
+        """Admit one active job, replacing its existing reservation on finalize."""
+        active = retained = 0
+        for job in self.jobs.values():
+            if job is current or job.state in TERMINAL:
+                continue
+            reserved += len(job.audio) + len(job.asset)
+            if job.awaiting_recovery:
+                # Limit new recordings on this frame without evicting a WAV
+                # or charging an idle upload against another frame's slots.
+                if job.device == recording_for:
+                    retained += 1
+                continue
+            active += 1
+            # Account for bytes promised to other frames before they arrive.
+            if job.state == "uploading":
+                reserved += MAX_AUDIO
+            if job.state in {"uploading", "uploaded", "processing"}:
+                device = self.devices.get(job.device)
+                reserved += device.panel_size if device else MAX_PANEL
+        if max(active, retained, len(self.tasks)) >= MAX_JOBS or reserved > MAX_STORAGE:
             raise web.HTTPServiceUnavailable(reason="capacity_exceeded")
 
     def _device(self, key: object, user: object = _NO_USER) -> Device:
@@ -218,7 +319,7 @@ class Backend:
                 if 0 <= percent <= 100:
                     telemetry["battery_percent"] = percent
             self.telemetry[device.id] = telemetry
-            await asyncio.to_thread(self.store.telemetry, device.id, telemetry)
+            await self.writer.write(partial(self.store.telemetry, device.id, telemetry))
             body: dict[str, object] = {
                 "has_new_upload": False, "presigned_url": None, "firmware": None,
                 "next_image_utc": self._next_wake(device),
@@ -261,7 +362,7 @@ class Backend:
             await self._expire()
             if self._busy(device):
                 raise web.HTTPConflict(reason="frame_busy")
-            self._capacity(MAX_AUDIO + device.panel_size)
+            self._capacity(MAX_AUDIO + device.panel_size, recording_for=device.id)
             now = self.clock()
             job = Job(secrets.token_hex(16), device.id, "voice", "uploading", now,
                       now + JOB_TTL, secrets.token_urlsafe(32), secrets.token_urlsafe(32))
@@ -318,10 +419,15 @@ class Backend:
                 raise web.HTTPConflict(reason="audio_not_uploaded")
             if job.orientation is not None and job.orientation != orientation:
                 raise web.HTTPConflict(reason="orientation_changed")
-            job.orientation = orientation
-            if job.state == "uploaded":
+            if job.state == "uploaded" and job.id not in self.tasks:
+                if self._busy(device, except_job=job.id):
+                    raise web.HTTPConflict(reason="frame_busy")
+                self._capacity(len(job.audio) + device.panel_size, current=job)
+                job.orientation = orientation
+                # A failed or interrupted save must not leave a job processing
+                # without a worker. On restart SQLite resumes either state.
+                await self._save(replace(job, state="processing"))
                 job.state = "processing"
-                await self._save(job)
                 processing = asyncio.create_task(self._process(device, job))
                 self.tasks[job.id] = processing
                 processing.add_done_callback(lambda _: self.tasks.pop(job.id, None))
@@ -352,29 +458,70 @@ class Backend:
                 # first offer. Failed voice work leaves that artwork available.
                 for art in self.jobs.values():
                     if (art.device == device.id and art.kind == "art" and art.state == "ready"
-                        and art.offered_at is None and art.created <= job.created):
-                        await self._cancel_art(art)
+                        and art.offered_at is None and art.created < job.created):
+                        await self._end_job(art, "cancelled")
         except asyncio.CancelledError:
             # Retain the same identity for reconciliation after listener restart.
             raise
+        except _VoiceNotDispatched:
+            async with self.lock:
+                if job.state != "processing":
+                    return
+                if job.expires <= self.clock():
+                    await self._end_job(job, "expired")
+                else:
+                    # The original recording can still reconcile under the same
+                    # ID and deadline. No provider was authorized by this reply.
+                    job.state = "uploaded"
+                    await self._save_outcome(job)
         except Exception:
             async with self.lock:
                 if job.state not in TERMINAL:
-                    job.state, job.audio = "uncertain", b""
-                    await self._save(job)
+                    await self._end_job(job, "uncertain")
+
+    def _check_voice_active(self, job: Job) -> None:
+        if job.state != "processing" or job.expires <= self.clock():
+            raise _VoiceNotDispatched
+
+    def _newer_art_headers(self, job: Job) -> dict[str, str]:
+        """Protect newer handoffs when a retained recording first reaches HA."""
+        unconfirmed: list[str] = []
+        for other in self.jobs.values():
+            if other.device != job.device or other.id == job.id or other.created < job.created:
+                continue
+            if other.kind == "art" or other.content_hash:
+                return {"X-Fraimic-Newer-Art": "1"}
+            # HA may have saved a preview just before we lost its reply. Only
+            # HA can tell which of these finalize attempts became its preview.
+            if other.orientation is not None:
+                if len(unconfirmed) == MAX_VOICE_HINTS:
+                    return {"X-Fraimic-Newer-Art": "1"}  # Preserve on overflow.
+                unconfirmed.append(other.id)
+        return {"X-Fraimic-Newer-Voice": ",".join(unconfirmed)} if unconfirmed else {}
 
     async def _ha_voice(self, device: Device, job: Job) -> bytes:
         assert self.session is not None
         headers = {"Authorization": f"Bearer {device.bridge_token}",
                    "X-Fraimic-Job": job.id, "X-Fraimic-Orientation": job.orientation or "portrait",
-                   "Content-Type": "audio/wav"}
-        async with self.session.post(f"{origin(device.ha_url)}/api/fraimic/backend/voice",
-                                     data=job.audio, headers=headers, allow_redirects=False) as reply:
-            forward = reply.status == 202 and reply.headers.get("X-Fraimic-Forward") == "fraimic"
-            if not forward:
-                if reply.status != 200:
+                   "Content-Type": "audio/wav", **self._newer_art_headers(job)}
+
+        delays = iter(VOICE_RECOVERY_DELAYS)
+        while True:
+            self._check_voice_active(job)
+            async with self.session.post(f"{origin(device.ha_url)}/api/fraimic/backend/voice",
+                                         data=job.audio, headers=headers, allow_redirects=False) as reply:
+                if reply.status == 200:
+                    return await self._read_panel(reply, device)
+                if reply.status == 202 and reply.headers.get("X-Fraimic-Forward") == "fraimic":
+                    break
+                # Never retry an ordinary error, timeout or ambiguous provider outcome.
+                if reply.status != 409 or reply.headers.get("X-Fraimic-Voice") != "recovering":
                     raise ValueError("HA voice failed")
-                return await self._read_panel(reply, device)
+            delay = next(delays, None)
+            if delay is None or self.clock() + delay >= job.expires:
+                raise _VoiceNotDispatched
+            await asyncio.sleep(delay)
+        self._check_voice_active(job)
         return await self._vendor_voice(device, job)
 
     @staticmethod
@@ -407,6 +554,7 @@ class Backend:
             if reply.status != 200:
                 raise ValueError("Vendor presign failed")
             grant = await reply.json(content_type=None)
+        self._check_voice_active(job)
         fields = grant.get("fields") or {}
         if not isinstance(fields, dict) or not all(isinstance(v, str) for v in fields.values()):
             raise ValueError("Unexpected vendor upload fields")
@@ -417,12 +565,14 @@ class Backend:
         async with self.session.post(signed(grant["url"]), data=form, allow_redirects=False) as reply:
             if reply.status not in (200, 201, 204):
                 raise ValueError("Vendor upload failed")
+        self._check_voice_active(job)
         async with self.session.post(f"{self.vendor_url}/api/v1/upload/audio/finalize", json={
             **identity, "key": str(grant["key"]), "orientation": job.orientation or "portrait",
         }, allow_redirects=False) as reply:
             if reply.status != 200:
                 raise ValueError("Vendor art failed")
             result = await reply.json(content_type=None)
+        self._check_voice_active(job)
         async with self.session.get(signed(result["presigned_url"]), allow_redirects=False) as reply:
             if reply.status != 200:
                 raise ValueError("Vendor panel failed")
@@ -438,9 +588,19 @@ class Backend:
             device = self.devices[job.device]
             if self._busy(device, except_job=job.id):
                 raise web.HTTPConflict(reason="frame_busy")
+            previous = job.state, job.attempts, job.busy_until
             job.state, job.attempts = "transferring", job.attempts + 1
             job.busy_until = self.clock() + 180
-            await self._save(job)
+            # The initial write and any rollback share one wait budget. Even
+            # at the deadline the writer accepts the rollback before awaiting.
+            deadline = asyncio.get_running_loop().time() + TRANSFER_TIMEOUT
+            try:
+                await self._commit_transfer(self._save(job, deadline=deadline))
+            except (asyncio.CancelledError, Exception):
+                # Streaming never began. Keep the attempt and the old render guard.
+                job.state, job.attempts, job.busy_until = previous
+                await self._commit_transfer(self._save_outcome(job, deadline=deadline))
+                raise
             data = job.asset
         reply = web.StreamResponse(headers={"Content-Type": "application/octet-stream",
                                    "Content-Length": str(len(data)), "Cache-Control": "no-store"})
@@ -454,23 +614,74 @@ class Backend:
                 complete = True
             return reply
         finally:
-            async with self.lock:
-                if job.state == "transferring":
-                    job.state = "served" if complete else "ready"
-                    if complete:
-                        job.served_at = self.clock()
-                        job.expires = min(job.expires, self.clock() + 180)
-                    job.busy_until = self.clock() + device.settle
-                    await self._save(job)
+            await self._commit_transfer(self._finish_transfer(job, complete))
+
+    async def _finish_transfer(self, job: Job, complete: bool) -> None:
+        async with self.lock:
+            if job.state != "transferring":
+                return
+            now = self.clock()
+            if complete:
+                job.state = "served"
+                job.served_at = now
+                job.expires = min(job.expires, now + 180)
+            else:
+                job.restore_transfer_state()
+            job.busy_until = now + self.devices[job.device].settle
+            await self._save_outcome(job)
+
+    def _superseded_hash(self, device: Device, ident: str) -> str | None:
+        """Prove a later voice transfer even if HA was offline through cleanup."""
+        art = self.jobs.get(ident)
+        if art is not None:
+            if art.device != device.id or art.kind != "art" or art.state == "transferring":
+                return None
+            served, digest = art.served_at, art.content_hash
+        else:
+            archived = self._archived.get((device.id, "art"))
+            if archived is None or archived.art_id != ident:
+                return None
+            served, digest = archived.served_at, archived.art_hash
+        if served is None:
+            return None
+        voice = self._archived.get((device.id, "voice"))
+        if (voice is not None and voice.served_at > served) or any(
+            j.device == device.id and j.kind == "voice" and j.served_at is not None
+            and j.served_at > served for j in self.jobs.values()
+        ):
+            return digest
+        return None
 
     async def state(self, request: web.Request) -> web.Response:
         device = self._bridge(request)
         async with self.lock:
             await self._expire()
-            jobs = [j for j in self.jobs.values() if j.device == device.id]
-            return response({"busy": self._busy(device), "next_image_utc": self._next_wake(device),
-                             "device": self.telemetry.get(device.id, {}),
-                             "jobs": [j.status() for j in jobs[-8:]]})
+            jobs = [j for j in self.jobs.values() if j.device == device.id
+                    and not (j.state in TERMINAL and j.id in self._pending_saves)]
+            recent = jobs[-8:]
+            # A resumed recording can finish long after both jobs left the
+            # snapshot. Include the requested handoff and latest voice transfer.
+            preview = request.headers.get("X-Fraimic-Job")
+            if len(jobs) > 8 and preview:
+                voice = max((j for j in jobs if j.kind == "voice" and j.served_at is not None),
+                            key=lambda j: j.served_at or 0, default=None)
+                recent = [j for j in jobs[:-8] if j.id == preview or j is voice] + recent
+            telemetry = self.telemetry.get(device.id, {})
+            body = {"busy": self._busy(device), "next_image_utc": self._next_wake(device),
+                    "device": telemetry, "jobs": [j.status() for j in recent]}
+            if preview and (digest := self._superseded_hash(device, preview)):
+                body["superseded_art"] = {"job_id": preview, "content_hash": digest}
+            elif preview and preview not in self.jobs:
+                archived = self._archived.get((device.id, "art"))
+                if archived is not None and archived.art_id == preview:
+                    body["archived_art"] = {"job_id": preview, "content_hash": archived.art_hash}
+            try:
+                return response(body)
+            except ValueError:
+                # JSON escaping can expand the optional poll strings beyond
+                # the wire limit. Keep contact, battery and transfer evidence.
+                body["device"] = {k: v for k, v in telemetry.items() if k in {"last_seen", "battery_percent"}}
+                return response(body)
 
     async def schedule(self, request: web.Request) -> web.Response:
         device = self._bridge(request)
@@ -479,7 +690,7 @@ class Backend:
         if wake is not None and (type(wake) is not int or not self.clock() + 30 < wake < self.clock() + 366 * 86400):
             raise ValueError("Wake must be a future whole-second UTC epoch")
         async with self.lock:
-            await asyncio.to_thread(self.store.wake, device.id, wake)
+            await self.writer.write(partial(self.store.wake, device.id, wake))
             self.wakes[device.id] = wake
         return response({"next_image_utc": wake})
 
@@ -496,6 +707,20 @@ class Backend:
         digest = hashlib.sha256(data).hexdigest()
         async with self.lock:
             await self._expire()
+            # An overlay can race the HA poll that observes a late voice
+            # transfer. Check again at acceptance, before replacing any art.
+            if base_id := request.headers.get("X-Fraimic-Overlay-Job"):
+                base = self.jobs.get(base_id)
+                base_hash = request.headers.get("X-Fraimic-Overlay-Hash")
+                if base is not None and (base.device != device.id or base.kind != "art"
+                    or base.state == "transferring" or base.content_hash != base_hash):
+                    raise web.HTTPConflict(reason="overlay_base_changed")
+                archived = self._archived.get((device.id, "art"))
+                if (base is None and archived is not None and archived.art_id == base_id
+                    and archived.art_hash != base_hash):
+                    raise web.HTTPConflict(reason="overlay_base_changed")
+                if base_hash and self._superseded_hash(device, base_id) == base_hash:
+                    raise web.HTTPPreconditionFailed(reason="overlay_superseded")
             existing = self.jobs.get(ident)
             if existing is not None:
                 if existing.device != device.id or existing.kind != "art" or existing.content_hash != digest:

@@ -287,6 +287,27 @@ def test_cleanup_counts_metadata_toward_size_limit(tmp_path, monkeypatch) -> Non
     assert manager._read_source_sync("newer-picture", None) == b"image"
 
 
+def test_cleanup_keeps_source_renamed_during_scan(tmp_path, monkeypatch) -> None:
+    cache_mod = _load_cache(monkeypatch)
+    manager = cache_mod.ArtworkCache(_Hass(tmp_path, []))
+    manager._setup_sync()
+    source = manager._item_dir("picture") / "source.bin"
+    source.parent.mkdir(parents=True)
+    pending = source.with_suffix(".bin.pending.tmp")
+    pending.write_bytes(b"fresh")
+    is_file = Path.is_file
+
+    def finish_write(path):
+        found = is_file(path)
+        if path == pending:
+            pending.replace(source)  # The writer finishes between discovery and stat.
+        return found
+
+    monkeypatch.setattr(Path, "is_file", finish_write)
+    manager._cleanup_sync(cache_mod.CachePolicy(True, 60, None))
+    assert manager._read_source_sync("picture", None) == b"fresh"
+
+
 def test_cleanup_removes_expired_items_and_evicts_lru(tmp_path, monkeypatch) -> None:
     cache_mod = _load_cache(monkeypatch)
     manager = cache_mod.ArtworkCache(_Hass(tmp_path, []))

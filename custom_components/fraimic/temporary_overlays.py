@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import logging
 import time
@@ -51,7 +52,7 @@ class TemporaryOverlays:
     def __init__(self, hass, entry):
         self.hass, self.entry = hass, entry
         self._store: Store[dict[str, Any]] = Store(
-            hass, 1, f"{DOMAIN}_current_artwork_{entry.entry_id}"
+            hass, 1, f"{DOMAIN}_current_artwork_{entry.entry_id}", atomic_writes=True
         )
         self.base = None
         self.art = None
@@ -71,6 +72,9 @@ class TemporaryOverlays:
         self._next_refresh_at = 0.0
         self.last_signature = ""
         self.submitted_hash = None
+        self.submitted_job = None
+        self.legacy_jobs: tuple[str, ...] | None = None
+        self.migrated_token = None
         self.submitted_via_cloud = False
         self.dirty = False
         self._refreshing = False
@@ -87,6 +91,8 @@ class TemporaryOverlays:
 
     async def async_setup(self):
         saved = await self._store.async_load() or {}
+        # A completed migration stays completed even if the picture was retired.
+        self.migrated_token = saved.get("migrated_token")
         if saved.get("geometry") != self._geometry():
             return
         try:
@@ -126,8 +132,28 @@ class TemporaryOverlays:
         self.permanent = saved.get("permanent", self._configured_permanent())
         self.last_signature = saved.get("signature", "")
         self.submitted_hash = saved.get("submitted_hash")
+        self.submitted_job = saved.get("submitted_job")
         self.submitted_via_cloud = saved.get("submitted_via_cloud", False)
+        # Older versions saved the delivery ID separately. A pending ID is
+        # written before POST. Only its receipt or a matching preview proves
+        # acceptance locally. Ask the companion about ambiguous candidates.
+        if "submitted_job" not in saved and self.submitted_hash and not self.submitted_via_cloud:
+            backend = getattr(self.entry.runtime_data, "backend", None)
+            if backend is not None:
+                pending = backend.pending or {}
+                preview = (backend.preview or {}).get("job")
+                candidate = pending.get("id") if pending.get("hash") == self.submitted_hash else None
+                if candidate and (candidate == preview or isinstance(pending.get("expires_at"), (int, float))):
+                    self.submitted_job = candidate
+                else:
+                    self.legacy_jobs = tuple(job for job in (candidate, preview) if job)
         self.dirty = saved.get("dirty", False)
+
+    async def async_restore_job(self, ident: str) -> None:
+        """Keep the verified legacy identity with its composition from now on."""
+        self.submitted_job = ident
+        self.legacy_jobs = None
+        await self._async_save()
 
     def start(self):
         self._unsub = async_track_time_interval(
@@ -145,10 +171,10 @@ class TemporaryOverlays:
 
     @property
     def holds_playback(self):
-        return (
+        return self.base is not None and self.legacy_jobs is None and (
             self.active
             or self.dirty
-            or (self.base is not None and self.signature(None, True) != self.last_signature)
+            or self.signature(None, True) != self.last_signature
         )
 
     def _configured_permanent(self):
@@ -209,7 +235,7 @@ class TemporaryOverlays:
 
     async def async_accept(
         self, base, art, title, inherit, signature, content_hash, *,
-        via_cloud=False, source=None,
+        via_cloud=False, source=None, submitted_job=None,
     ):
         title = title or "Artwork"
         active = self.active
@@ -231,6 +257,8 @@ class TemporaryOverlays:
             and self.inherit == inherit
             and self.last_signature == signature
             and self.submitted_hash == content_hash
+            and self.submitted_job == submitted_job
+            and self.legacy_jobs is None
             and self.submitted_via_cloud == via_cloud
             and self.dirty == dirty
             and self.temporary == temporary
@@ -246,6 +274,8 @@ class TemporaryOverlays:
         self.source = source
         self.last_signature = signature
         self.submitted_hash = content_hash
+        self.submitted_job = submitted_job
+        self.legacy_jobs = None
         self.submitted_via_cloud = via_cloud
         self.dirty = dirty
         self.temporary = temporary
@@ -254,11 +284,35 @@ class TemporaryOverlays:
         if not unchanged:
             await self._async_save()
 
-    async def async_mark_dirty(self):
+    async def async_mark_dirty(self, *, clean_job=None, queue_token=None):
         """Persist that the retained artwork needs fresh composition."""
+        if self.base is None:
+            return
         self.dirty = True
         self._next_refresh_at = 0
-        await self._async_save()
+        if clean_job is None:
+            await self._async_save()
+            return
+
+        from .backend_errors import BackendUnavailable
+
+        # Store logs write errors and can defer a save in memory at shutdown.
+        # Verify the atomic handoff before the LAN queue gives up its copy.
+        digest = hashlib.sha256(self.base[0]).hexdigest()
+        snapshot = await self._async_snapshot()
+        snapshot.update(submitted_job=clean_job, submitted_hash=digest,
+                        submitted_via_cloud=False, migrated_token=queue_token)
+        try:
+            await self._store.async_save(snapshot)
+            saved = await self._store.async_load()
+        except (HomeAssistantError, OSError) as err:
+            raise BackendUnavailable("Could not save the queued artwork refresh") from err
+        if self.hass.is_stopping or saved != snapshot:
+            raise BackendUnavailable("Could not verify the queued artwork refresh")
+        self.submitted_job, self.submitted_hash = clean_job, digest
+        self.submitted_via_cloud = False
+        self.legacy_jobs = None
+        self.migrated_token = queue_token
 
     async def async_cloud_withdrawn(self):
         """A cloud-queued composite was withdrawn before reaching the glass."""
@@ -268,7 +322,7 @@ class TemporaryOverlays:
         self.submitted_via_cloud = False
         await self.async_mark_dirty()
 
-    async def _async_save(self):
+    async def _async_snapshot(self) -> dict[str, Any]:
         encoded = (
             await self.hass.async_add_executor_job(
                 lambda: base64.b64encode(self.base[0]).decode()
@@ -276,27 +330,32 @@ class TemporaryOverlays:
             if self.base
             else ""
         )
-        await self._store.async_save(
-            {
-                "geometry": self._geometry(),
-                "base": encoded,
-                "mode": self.base[2] if self.base else "none",
-                "art": self.art,
-                "source": self.source,
-                "title": self.title,
-                "inherit": self.inherit,
-                "permanent": self.permanent,
-                "temporary": self.temporary,
-                "expires_at": self.expires_at,
-                "refresh_interval": self.refresh_interval,
-                "composed_valid_until": self.composed_valid_until,
-                "next_refresh_at": self._next_refresh_at,
-                "signature": self.last_signature,
-                "submitted_hash": self.submitted_hash,
-                "submitted_via_cloud": self.submitted_via_cloud,
-                "dirty": self.dirty,
-            }
-        )
+        snapshot = {
+            "geometry": self._geometry(),
+            "base": encoded,
+            "mode": self.base[2] if self.base else "none",
+            "art": self.art,
+            "source": self.source,
+            "title": self.title,
+            "inherit": self.inherit,
+            "permanent": self.permanent,
+            "temporary": self.temporary,
+            "expires_at": self.expires_at,
+            "refresh_interval": self.refresh_interval,
+            "composed_valid_until": self.composed_valid_until,
+            "next_refresh_at": self._next_refresh_at,
+            "signature": self.last_signature,
+            "submitted_hash": self.submitted_hash,
+            "migrated_token": self.migrated_token,
+            "submitted_via_cloud": self.submitted_via_cloud,
+            "dirty": self.dirty,
+        }
+        if self.legacy_jobs is None:
+            snapshot["submitted_job"] = self.submitted_job
+        return snapshot
+
+    async def _async_save(self):
+        await self._store.async_save(await self._async_snapshot())
         self._saved_composed_valid_until = self.composed_valid_until
 
     async def async_show(
@@ -393,19 +452,20 @@ class TemporaryOverlays:
         runtime = self.entry.runtime_data
         if apply_settings:
             async with runtime.upload_lock:
-                self.permanent = self._configured_permanent()
-                self.dirty = True
-                await self._async_save()
+                if self.base is not None:
+                    self.permanent = self._configured_permanent()
+                    self.dirty = True
+                    await self._async_save()
+        if self.base is None:
+            raise HomeAssistantError(
+                "The clean artwork is unavailable. Show a picture through Fraimic first."
+            )
         scheduler = runtime.scheduler
         if self._refreshing or (
             scheduler and (scheduler.busy or scheduler.external_upload_active)
         ):
             await self.async_mark_dirty()
             return {"uploaded": False, "deferred": True}
-        if self.base is None:
-            raise HomeAssistantError(
-                "The clean artwork is unavailable. Show a picture through Fraimic first."
-            )
         from .services import async_render_and_upload
 
         self._refreshing = True
@@ -426,7 +486,8 @@ class TemporaryOverlays:
                 overlay_refresh=True,
             )
             if (
-                not result.get("displayed")
+                self.base is not None
+                and not result.get("displayed")
                 and not result.get("cloud_queued")
                 and not result.get("backend_queued")
                 and not result.get("unchanged")
@@ -434,8 +495,10 @@ class TemporaryOverlays:
                 self.dirty = True
             return {key: value for key, value in result.items() if key != "preview_png"}
         except HomeAssistantError:
-            self.dirty = True
-            failed = True
+            # A status poll can retire the picture while we wait for the lock.
+            if self.base is not None:
+                self.dirty = True
+                failed = True
             raise
         finally:
             self._retry_at = time.time() + 60
@@ -459,6 +522,7 @@ class TemporaryOverlays:
         )
         if (
             self.base is None
+            or self.legacy_jobs is not None
             or self._refreshing
             or (now < self._retry_at and not newly_expired)
         ):
@@ -507,6 +571,8 @@ class TemporaryOverlays:
         ):
             self.base = None
             self.submitted_hash = None
+            self.submitted_job = None
+            self.legacy_jobs = None
             self.submitted_via_cloud = False
             self.dirty = False
             self.temporary = []

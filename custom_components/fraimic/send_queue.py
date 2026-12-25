@@ -111,6 +111,12 @@ class FraimicSendQueue:
             self._pending = data["pending"]
             backend = getattr(self._entry.runtime_data, "backend", None)
             cloud = getattr(self._entry.runtime_data, "cloud", None)
+            controller = getattr(self._entry.runtime_data, "temporary_overlays", None)
+            token = self._pending.get("token", self._pending.get("queued_at"))
+            if token is not None and token == getattr(controller, "migrated_token", None):
+                # The clean handoff was saved, but HA stopped before dequeue.
+                await self._async_clear("Queued for local backend delivery", delivered=True)
+                return
             hybrid = getattr(self._entry, "options", {}).get(CONF_DELIVERY_MODE) == DELIVERY_HYBRID
             if cloud is not None and not hybrid:
                 await self.async_discard()
@@ -133,20 +139,20 @@ class FraimicSendQueue:
                     with open(self._bin_path, "rb") as file:
                         return file.read(MAX_BIN_SIZE + 1)
 
-                controller = getattr(self._entry.runtime_data, "temporary_overlays", None)
-                if controller is not None and controller.base is not None and self._pending.get("content_hash") == controller.submitted_hash:
-                    # A restored composition may have expired while asleep.
-                    # Preserve its artwork and let the lifecycle refresh overlays.
-                    packed = controller.base[0]
-                    await controller.async_mark_dirty()
-                else:
-                    packed = await self._hass.async_add_executor_job(read_pending)
-                await backend.async_deliver(packed)
-                # Keep the local payload until the durable pull acceptance.
-                # A failed setup retains it for the next setup retry.
+                recompose = (controller is not None and controller.base is not None
+                             and self._pending.get("content_hash") == controller.submitted_hash)
+                # An overlay may have expired. Bind refreshes to the clean
+                # picture the companion actually receives.
+                packed = controller.base[0] if recompose else await self._hass.async_add_executor_job(read_pending)
+                accepted = None
+                try:
+                    accepted = await backend.async_deliver(packed)
+                finally:
+                    if recompose:
+                        await controller.async_mark_dirty(clean_job=accepted, queue_token=token)
+                # Keep the local payload through both acceptance and the refresh save.
                 await self._async_clear("Queued for local backend delivery", delivered=True)
             elif cloud is not None:
-                controller = getattr(self._entry.runtime_data, "temporary_overlays", None)
                 if controller is not None and controller.base is not None and self._pending.get("content_hash") == controller.submitted_hash:
                     # Let the overlay lifecycle recompose and validate expiry
                     # after setup, rather than migrating stale rendered bytes.
